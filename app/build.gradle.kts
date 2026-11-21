@@ -57,6 +57,20 @@ if (providers.environmentVariable("CI").isPresent && releaseBuildRequested) {
 
 val wearVersion = WearVersion.resolve(rootDir.toPath(), System.getenv(), releaseSigningConfigured)
 
+val communityPdl = providers.environmentVariable("DITTO_COMMUNITY_IDENTITY").orNull
+    ?.trim()
+    ?.filterNot { it == ' ' || it == '\t' || it == '\r' || it == '\n' }
+    .orEmpty()
+if (providers.environmentVariable("CI").isPresent && releaseBuildRequested && communityPdl.isEmpty()) {
+    throw GradleException("DITTO_COMMUNITY_IDENTITY is required for CI release builds.")
+}
+if (communityPdl.isNotEmpty() &&
+    (communityPdl.length > 65535 || !communityPdl.matches(Regex("[A-Za-z0-9_-]+={0,2}")) ||
+        communityPdl.length % 4 == 1 || ('=' in communityPdl && communityPdl.length % 4 != 0))
+) {
+    throw GradleException("DITTO_COMMUNITY_IDENTITY has invalid encoding.")
+}
+
 val sdkPath = providers.gradleProperty("weartakPluginSdkAar").orNull
     ?: throw GradleException("Set -PweartakPluginSdkAar to the verified combined WearTAK SDK AAR.")
 val sdkFile = file(sdkPath)
@@ -196,6 +210,7 @@ android {
         targetSdk = 34
         versionCode = wearVersion.code
         versionName = wearVersion.name
+        buildConfigField("String", "DITTO_COMMUNITY_IDENTITY", "\"$communityPdl\"")
     }
 
     compileOptions {

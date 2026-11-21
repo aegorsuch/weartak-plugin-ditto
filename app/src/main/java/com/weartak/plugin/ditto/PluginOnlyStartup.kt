@@ -153,7 +153,7 @@ internal class PluginOnlyStartup(
                         }
                     }
                     pending = null
-                    if (!accepted) started.close()
+                    if (!accepted) closeEngine(started, null)
                     if (accepted) {
                         val pli = PluginOnlyPliTransport(
                             selected.transport, selected.uid,
@@ -242,7 +242,7 @@ internal class PluginOnlyStartup(
             try {
                 executor.execute {
                     try {
-                        stopped.close()
+                        closeEngine(stopped, pli)
                     } catch (error: Exception) {
                         if (error is InterruptedException) Thread.currentThread().interrupt()
                         Log.w(TAG, "Plugin-only cleanup failed")
@@ -251,6 +251,23 @@ internal class PluginOnlyStartup(
             } catch (_: RejectedExecutionException) {
                 Log.w(TAG, "Plugin-only cleanup could not be scheduled")
             }
+        }
+    }
+
+    private fun closeEngine(stopped: PluginOnlyEngine, pli: PluginOnlyPliTransport?) {
+        val drained = pli?.awaitClosed(readTimeoutMillis) ?: true
+        stopped.close()
+        if (!drained) {
+            Log.w(TAG, "Plugin-only transport did not drain; recovery remains uncertain")
+            return
+        }
+        if (recovery.markCleanAfterLocalShutdown()) {
+            synchronized(lock) {
+                nativeAdmitted = false
+                state = State.UNAVAILABLE
+            }
+        } else {
+            Log.w(TAG, "Plugin-only recovery fence could not be cleared")
         }
     }
 

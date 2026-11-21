@@ -105,6 +105,9 @@ internal class DittoPointLedger(preferences: SharedPreferences) {
         const val MAX_RECORD_BYTES = 384 * 1024
         const val MAX_TOTAL_BYTES = 8 * 1024 * 1024
 
+        fun validateSnapshot(snapshot: Map<String, String>) =
+            PointRecordStore.validateSnapshot(snapshot, MAX_ENTRIES, MAX_TOTAL_BYTES, MAX_RECORD_BYTES, ::validateRecord)
+
         private fun validateRecord(key: String, record: JSONObject) {
             val uid = record.get("uid") as? String
             val owner = record.get("owner") as? String

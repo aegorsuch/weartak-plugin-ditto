@@ -31,11 +31,15 @@ internal interface GroupBlobStore {
     fun write(bytes: ByteArray)
 }
 
-internal class AtomicGroupBlobStore(file: File) : GroupBlobStore {
+internal class AtomicGroupBlobStore(
+    file: File,
+    private val syncDirectory: ((File) -> Unit)? = null,
+) : GroupBlobStore {
     private val base = file
     private val pending = File(file.path + ".new")
 
     override fun read(): ByteArray? {
+        syncDirectory?.invoke(checkNotNull(base.absoluteFile.parentFile))
         if (!base.exists()) return null
         return FileInputStream(base).use { input ->
             val out = ByteArrayOutputStream()
@@ -61,6 +65,7 @@ internal class AtomicGroupBlobStore(file: File) : GroupBlobStore {
                 pending.toPath(), base.toPath(),
                 StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
             )
+            syncDirectory?.invoke(checkNotNull(base.absoluteFile.parentFile))
         } finally {
             Files.deleteIfExists(pending.toPath())
         }

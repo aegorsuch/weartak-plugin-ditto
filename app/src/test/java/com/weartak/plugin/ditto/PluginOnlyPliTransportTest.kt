@@ -28,6 +28,7 @@ class PluginOnlyPliTransportTest {
         lateinit var capabilities: TransportCapabilitiesParcel
         val deliveries = LinkedBlockingQueue<TransportDeliveryParcel>()
         var failReport = false
+        var unregister: () -> TransportResultParcel = { TransportResultParcel(TransportResultCode.ACCEPTED) }
         var beforeRegisterReturns: (IPluginTransportCallbackV1) -> Unit = {}
         override fun getHostCapabilities() = TransportCapabilitiesParcel()
         override fun registerTransport(capabilities: TransportCapabilitiesParcel, callback: IPluginTransportCallbackV1): TransportResultParcel {
@@ -36,7 +37,7 @@ class PluginOnlyPliTransportTest {
             beforeRegisterReturns(callback)
             return TransportResultParcel(TransportResultCode.ACCEPTED, "session", null)
         }
-        override fun unregisterTransport(sessionId: String?) = TransportResultParcel(TransportResultCode.ACCEPTED)
+        override fun unregisterTransport(sessionId: String?) = unregister()
         override fun receiveMessage(sessionId: String?, channelId: String?, message: TransportMessageParcel?) =
             TransportResultParcel(TransportResultCode.ACCEPTED)
         override fun reportDelivery(sessionId: String?, delivery: TransportDeliveryParcel): TransportResultParcel {
@@ -286,6 +287,46 @@ class PluginOnlyPliTransportTest {
             assertEquals(TransportResultCode.LIMIT_EXCEEDED, host.callback.sendMessage(request("message-256")).code)
             assertTrue(failed.await(5, TimeUnit.SECONDS))
             assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request("message-257")).code)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `close waits for successful unregister and draining`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val host = Host().apply {
+            unregister = {
+                entered.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+                TransportResultParcel(TransportResultCode.ACCEPTED)
+            }
+        }
+        val transport = PluginOnlyPliTransport(host, 123, { true }, { true }, { _, _ -> }, {})
+        try {
+            transport.register()
+            transport.close()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertFalse(transport.awaitClosed(20))
+            release.countDown()
+            assertTrue(transport.awaitClosed(5_000))
+        } finally {
+            release.countDown()
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `failed unregister never proves transport drained`() {
+        val host = Host().apply {
+            unregister = { TransportResultParcel(TransportResultCode.UNAVAILABLE) }
+        }
+        val transport = PluginOnlyPliTransport(host, 123, { true }, { true }, { _, _ -> }, {})
+        try {
+            transport.register()
+            transport.close()
+            assertFalse(transport.awaitClosed(5_000))
         } finally {
             transport.close()
         }

@@ -2,11 +2,16 @@
 package com.weartak.plugin.ditto
 
 import android.content.Context
+import com.weartak.plugin.ditto.group.AtomicGroupBlobStore
+import java.io.File
 
 internal class DittoOwnershipRegistry private constructor(context: Context) {
     private val trackerTrust = TrackerHostTrust(context)
     private val hostTrust = DittoHostTrust(context)
-    val recoveryFence = DurableRecoveryFence(context.getSharedPreferences("ditto-recovery-fence", Context.MODE_PRIVATE))
+    val recoveryFence = AtomicRecoveryFence(
+        DurableRecoveryFence(context.getSharedPreferences("ditto-recovery-fence", Context.MODE_PRIVATE)),
+        AtomicGroupBlobStore(File(context.noBackupFilesDir, "ditto-runtime-fence-v1.bin"), ::syncDirectory),
+    )
     val runtime = GuardedRuntime(
         factory = null,
         provisioning = null,

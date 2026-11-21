@@ -40,6 +40,9 @@ internal class BoundedSdkCalls(private val timeoutMillis: Long) {
 
     fun shutdown() = executor.shutdown()
 
+    @Synchronized
+    fun isUncertain(): Boolean = uncertain
+
     private companion object {
         const val TAG = "SdkGuardedRuntime"
     }

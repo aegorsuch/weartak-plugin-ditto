@@ -100,6 +100,68 @@ class DittoPointLifecycleTest {
     }
 
     @Test
+    fun `legacy point snapshots validate without changing ownership or watermarks`() {
+        val localPrefs = preferences()
+        val ledger = DittoPointLedger(localPrefs)
+        ledger.created("unpublished", "alice")
+        ledger.delete("unpublished", "alice", 1L)
+        ledger.created("point-1", "alice")
+        ledger.publish(document()) {}
+        ledger.delete("point-1", "alice", 1_700_000_000_001L)
+        val local = localPrefs.all.mapValues { it.value as String }
+        DittoPointLedger.validateSnapshot(local)
+        assertTrue(ledger.hasPending())
+        assertTrue(ledger.owns("unpublished"))
+
+        val remotePrefs = preferences()
+        val ingress = DittoPointIngress(remotePrefs)
+        ingress.accept(ingress.decode(tombstone(document())))
+        val remote = remotePrefs.all.mapValues { it.value as String }
+        DittoPointIngress.validateSnapshot(remote)
+        assertTrue(ingress.deleted(DittoCotDocument.decode(document())))
+
+        val localKey = local.keys.first()
+        assertThrows(IllegalStateException::class.java) {
+            DittoPointLedger.validateSnapshot(local - localKey + ("incorrect" to local.getValue(localKey)))
+        }
+        val remoteKey = remote.keys.single()
+        val corrupt = JSONObject(remote.getValue(remoteKey)).put("revision", "invalid").toString()
+        assertThrows(IllegalStateException::class.java) {
+            DittoPointIngress.validateSnapshot(mapOf(remoteKey to corrupt))
+        }
+    }
+
+    @Test
+    fun `point snapshots enforce record and entry limits`() {
+        val oversized = "x".repeat(DittoPointLedger.MAX_RECORD_BYTES + 1)
+        assertThrows(IllegalStateException::class.java) {
+            DittoPointLedger.validateSnapshot(mapOf("key" to oversized))
+        }
+        val tooMany = (0..DittoPointIngress.MAX_ENTRIES).associate { it.toString() to "{}" }
+        assertThrows(IllegalStateException::class.java) {
+            DittoPointIngress.validateSnapshot(tooMany)
+        }
+    }
+
+    @Test
+    fun `legacy empty revision watermark remains conservative across restart`() {
+        for (deleted in listOf(false, true)) {
+            val prefs = preferences()
+            val doc = DittoCotDocument.decode(document())
+            val legacy = JSONObject().put("owner", doc.author).put("time", doc.time)
+                .put("revision", "").put("deleted", deleted).toString()
+            val snapshot = mapOf(doc.key to legacy)
+            DittoPointIngress.validateSnapshot(snapshot)
+            assertTrue(prefs.edit().putString(doc.key, legacy).commit())
+            val ingress = DittoPointIngress(prefs)
+            assertFalse(ingress.accept(ingress.decode(published(document()))))
+            val newer = ingress.decode(published(document(at = doc.time + 1)))
+            assertEquals(!deleted, ingress.accept(newer))
+            if (deleted) assertTrue(ingress.deleted(doc))
+        }
+    }
+
+    @Test
     fun `local revisions cannot roll back change origin or conflict at equal time`() {
         val ledger = DittoPointLedger(preferences())
         ledger.created("point-1", "alice")

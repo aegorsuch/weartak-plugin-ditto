@@ -56,19 +56,46 @@ internal class PointRecordStore(
     }
 
     private fun validateRecord(key: String, value: String) {
-        check(value.toByteArray(Charsets.UTF_8).size <= maxRecordBytes) { "Point record too large" }
-        try {
-            validate(key, parse(value))
-        } catch (_: JSONException) {
-            throw IllegalStateException("Invalid persisted point record")
-        } catch (_: IllegalArgumentException) {
-            throw IllegalStateException("Invalid persisted point record")
-        }
+        validateValue(key, value, maxRecordBytes, validate)
     }
 
-    private fun parse(value: String): JSONObject = try {
-        JSONObject(value)
-    } catch (_: JSONException) {
-        throw IllegalStateException("Invalid persisted point record")
+    companion object {
+        fun validateSnapshot(
+            snapshot: Map<String, String>,
+            maxEntries: Int,
+            maxBytes: Int,
+            maxRecordBytes: Int,
+            validate: (String, JSONObject) -> Unit,
+        ) {
+            check(snapshot.size <= maxEntries) { "Point storage entry capacity exceeded" }
+            var total = 0L
+            snapshot.forEach { (key, value) ->
+                total += value.toByteArray(Charsets.UTF_8).size
+                check(total <= maxBytes) { "Point storage byte capacity exceeded" }
+                validateValue(key, value, maxRecordBytes, validate)
+            }
+        }
+
+        private fun validateValue(
+            key: String,
+            value: String,
+            maxRecordBytes: Int,
+            validate: (String, JSONObject) -> Unit,
+        ) {
+            check(value.toByteArray(Charsets.UTF_8).size <= maxRecordBytes) { "Point record too large" }
+            try {
+                validate(key, parse(value))
+            } catch (_: JSONException) {
+                throw IllegalStateException("Invalid persisted point record")
+            } catch (_: IllegalArgumentException) {
+                throw IllegalStateException("Invalid persisted point record")
+            }
+        }
+
+        private fun parse(value: String): JSONObject = try {
+            JSONObject(value)
+        } catch (_: JSONException) {
+            throw IllegalStateException("Invalid persisted point record")
+        }
     }
 }

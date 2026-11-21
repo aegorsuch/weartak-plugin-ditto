@@ -41,7 +41,7 @@ plugin_tests:
   script:
     - |
       set -eu
-      unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD
+      unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD DITTO_COMMUNITY_IDENTITY
       sh ci/test_wear_version.sh
       sh ci/prepare_wear_version.sh
       GRADLE_ROOT="$( ( unset CI_JOB_TOKEN; sh ci/prepare_gradle.sh ) )"
@@ -75,18 +75,20 @@ signed_default_branch_build:
     action: prepare
   script:
     - |
+      set +x
       set -eu
       [ -n "${WEARTAK_RELEASE_KEYSTORE_B64:-}" ] || { echo "ERROR: WEARTAK_RELEASE_KEYSTORE_B64 missing"; exit 1; }
       [ -n "${RELEASE_STORE_PASSWORD:-}" ] || { echo "ERROR: RELEASE_STORE_PASSWORD missing"; exit 1; }
       [ -n "${RELEASE_KEY_ALIAS:-}" ] || { echo "ERROR: RELEASE_KEY_ALIAS missing"; exit 1; }
       [ -n "${RELEASE_KEY_PASSWORD:-}" ] || { echo "ERROR: RELEASE_KEY_PASSWORD missing"; exit 1; }
+      [ -n "${DITTO_COMMUNITY_IDENTITY:-}" ] || { echo "ERROR: DITTO_COMMUNITY_IDENTITY missing"; exit 1; }
       (
-        unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD
+        unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD DITTO_COMMUNITY_IDENTITY
         sh ci/prepare_wear_version.sh
       )
       GRADLE_ROOT="$(
         (
-          unset CI_JOB_TOKEN WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD
+          unset CI_JOB_TOKEN WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD DITTO_COMMUNITY_IDENTITY
           sh ci/prepare_gradle.sh
         )
       )"
@@ -94,7 +96,7 @@ signed_default_branch_build:
       export GRADLE_USER_HOME="$GRADLE_ROOT/gradle-home"
       SDK_AAR="$(
         (
-          unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD
+          unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD DITTO_COMMUNITY_IDENTITY
           sh ci/prepare_pinned_plugin_sdk.sh
         )
       )"
@@ -105,6 +107,7 @@ signed_default_branch_build:
         "-PweartakPluginSdkAar=$SDK_AAR" \
         "-PweartakHostServicesSdkAar=$(dirname "$SDK_AAR")/verified-weartak-plugin-host-services-sdk-release.aar" \
         clean :app:assembleRelease :app:verifyReleaseSigning --console=plain
+      unset DITTO_COMMUNITY_IDENTITY
       APK="app/build/outputs/apk/release/app-release.apk"
       [ -f "$APK" ] || { echo "ERROR: Signed release APK missing"; exit 1; }
       sha256sum "$APK" > app/build/outputs/apk/release/verified-apk.sha256

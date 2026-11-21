@@ -62,6 +62,13 @@ These checks use synthetic credentials and do not establish live CI access.
 
 ## Release readiness
 
+The protected signed build requires `DITTO_COMMUNITY_IDENTITY`, matching core's
+Community PDL input. The build embeds this value in `BuildConfig` and the APK:
+it can be recovered from the APK. The runtime does not yet use this input, and
+custom PDL selection and migration are not implemented. Unsigned CI tests clear
+the variable before building. Configure the protected, masked CI variable separately;
+do not commit its value or print it in job logs.
+
 This consumer is not production-ready merely because canonical version resolution
 works. The current TAK.gov default is `main`.
 Existing signing checks and protected default-branch restrictions remain required.

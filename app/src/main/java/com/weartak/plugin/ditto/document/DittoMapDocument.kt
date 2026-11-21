@@ -46,7 +46,8 @@ internal object DittoMapDocument {
                     !DittoCotXml.containsSensitiveEnrollmentText(it)) { "Invalid map document field" }
             }
         when (input.collection) {
-            Collection.MAPITEM -> require(DittoCotDocument.isMarkerType(input.type) || input.type == "b-m-r") {
+            Collection.MAPITEM -> require(DittoCotDocument.isMarkerType(input.type) || input.type == "b-m-r" ||
+                input.type == "b-a-g" || input.type == "b-a-o" || input.type.startsWith("b-a-o-")) {
                 "Unsupported mapitem type"
             }
             Collection.ALERT -> require(input.type == "b-a-g" || input.type == "b-a-o" ||

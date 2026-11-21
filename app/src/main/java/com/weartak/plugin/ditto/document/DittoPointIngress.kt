@@ -65,6 +65,9 @@ internal class DittoPointIngress(preferences: SharedPreferences) {
 
         fun decodePoint(raw: Map<String, Any?>): Point = Point.decode(raw)
 
+        fun validateSnapshot(snapshot: Map<String, String>) =
+            PointRecordStore.validateSnapshot(snapshot, MAX_ENTRIES, MAX_BYTES, MAX_BYTES, ::validateRecord)
+
         private fun validateRecord(key: String, record: JSONObject) {
             val owner = record.get("owner") as? String
             val time = (record.get("time") as? Number)?.toDouble()
@@ -73,7 +76,7 @@ internal class DittoPointIngress(preferences: SharedPreferences) {
                 owner.none(Char::isISOControl) && !DittoCotXml.containsSensitiveEnrollmentText(owner) &&
                 time != null && time.isFinite() &&
                 time > 0 && time <= MAX_TIMESTAMP && time == time.toLong().toDouble() &&
-                revision != null && hash.matches(revision) && record.get("deleted") is Boolean
+                revision != null && (revision.isEmpty() || hash.matches(revision)) && record.get("deleted") is Boolean
             ) { "Invalid persisted point watermark" }
         }
     }

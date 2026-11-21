@@ -18,6 +18,7 @@ import com.weartak.plugin.sdk.transport.model.TransportSendRequestParcel
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 
 internal class PluginOnlyPliTransport(
     private val host: IPluginTransportHostV1,
@@ -34,6 +35,8 @@ internal class PluginOnlyPliTransport(
     private val lock = Any()
     private var closed = false
     private var registrationAttempted = false
+    private var drainUncertain = false
+    private var unregistered = false
     private var session: TransportSession? = null
     private var pending: Pending? = null
 
@@ -139,6 +142,9 @@ internal class PluginOnlyPliTransport(
                 check(!closed && connectionValid())
                 session = TransportSession(id, hostUid, localCapabilities, now)
             }
+        } catch (error: Exception) {
+            synchronized(lock) { drainUncertain = true }
+            throw error
         } finally {
             calls.shutdown()
         }
@@ -185,6 +191,7 @@ internal class PluginOnlyPliTransport(
             }
             synchronized(lock) { if (pending === item) pending = null }
         } catch (error: Exception) {
+            synchronized(lock) { drainUncertain = true }
             if (error is InterruptedException) Thread.currentThread().interrupt()
             Log.w(TAG, "PLI transport failed; reconnect required")
             fail()
@@ -212,6 +219,8 @@ internal class PluginOnlyPliTransport(
             if (closed) return
             closed = true
             val id = session?.sessionId
+            if (registrationAttempted && id == null) drainUncertain = true
+            if (!registrationAttempted) unregistered = true
             session?.close()
             session = null
             pending = null
@@ -222,8 +231,16 @@ internal class PluginOnlyPliTransport(
                 executor.execute {
                     val calls = BoundedSdkCalls(5_000)
                     try {
-                        calls.invoke { host.unregisterTransport(sessionId) }
+                        val result = calls.invoke { host.unregisterTransport(sessionId) }
+                        synchronized(lock) {
+                            if (result.code == TransportResultCode.ACCEPTED) unregistered = true
+                            else {
+                                drainUncertain = true
+                                Log.w(TAG, "PLI transport unregister rejected")
+                            }
+                        }
                     } catch (error: Exception) {
+                        synchronized(lock) { drainUncertain = true }
                         if (error is InterruptedException) Thread.currentThread().interrupt()
                         Log.w(TAG, "PLI transport unregister failed")
                     } finally {
@@ -231,10 +248,22 @@ internal class PluginOnlyPliTransport(
                     }
                 }
             } catch (_: RejectedExecutionException) {
+                synchronized(lock) { drainUncertain = true }
                 Log.w(TAG, "PLI transport unregister could not be scheduled")
             }
         }
         executor.shutdown()
+    }
+
+    fun awaitClosed(timeoutMillis: Long): Boolean {
+        require(timeoutMillis > 0)
+        val terminated = try {
+            executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+        return terminated && synchronized(lock) { closed && unregistered && !drainUncertain }
     }
 
     private fun result(code: Int, sessionId: String? = null) =

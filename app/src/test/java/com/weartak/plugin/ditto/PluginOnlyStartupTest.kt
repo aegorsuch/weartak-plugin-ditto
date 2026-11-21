@@ -21,6 +21,7 @@ import com.weartak.plugin.sdk.lifecycle.PluginLifecycleEvent
 import com.weartak.plugin.sdk.lifecycle.PluginLifecycleMachine
 import com.weartak.plugin.sdk.model.*
 import com.weartak.plugin.sdk.transport.TransportContract
+import com.weartak.plugin.sdk.transport.TransportPayloadKind
 import com.weartak.plugin.sdk.transport.TransportResultCode
 import com.weartak.plugin.sdk.transport.aidl.IPluginTransportCallbackV1
 import com.weartak.plugin.sdk.transport.aidl.IPluginTransportHostV1
@@ -49,13 +50,14 @@ class PluginOnlyStartupTest {
         lateinit var callback: IPluginTransportCallbackV1
         val deliveries = LinkedBlockingQueue<TransportDeliveryParcel>()
         var beforeRegisterReturns: () -> Unit = {}
+        var unregister: () -> TransportResultParcel = { TransportResultParcel(TransportResultCode.ACCEPTED) }
         override fun getHostCapabilities() = TransportCapabilitiesParcel()
         override fun registerTransport(capabilities: TransportCapabilitiesParcel?, callback: IPluginTransportCallbackV1?): TransportResultParcel {
             this.callback = checkNotNull(callback)
             beforeRegisterReturns()
             return TransportResultParcel(TransportResultCode.ACCEPTED, "synthetic-session", null)
         }
-        override fun unregisterTransport(sessionId: String?) = TransportResultParcel(TransportResultCode.ACCEPTED)
+        override fun unregisterTransport(sessionId: String?) = unregister()
         override fun receiveMessage(sessionId: String?, channelId: String?, message: TransportMessageParcel?) =
             TransportResultParcel(TransportResultCode.ACCEPTED)
         override fun reportDelivery(sessionId: String?, delivery: TransportDeliveryParcel?): TransportResultParcel {
@@ -145,12 +147,16 @@ class PluginOnlyStartupTest {
         val control = Control()
         val started = CountDownLatch(1)
         val cleaned = CountDownLatch(1)
+        val allowCleanup = CountDownLatch(1)
         val startup = PluginOnlyStartup({ true }, { uid, pkg -> uid == 123 && pkg == "host" },
             FakeRecoveryFence(), { provisioning, uid, admit, _ ->
                 assertEquals("synthetic-watch", uid)
                 provisioning.applyOfflineLicense(System.currentTimeMillis()) { assertEquals("synthetic", it) }
                 admit { started.countDown() }
-                engine { cleaned.countDown() }
+                engine {
+                    assertTrue(allowCleanup.await(5, TimeUnit.SECONDS))
+                    cleaned.countDown()
+                }
             })
         try {
             startup.initialize(123, "host", extras(identity), control)
@@ -158,10 +164,12 @@ class PluginOnlyStartupTest {
             assertTrue(started.await(5, TimeUnit.SECONDS))
             startup.invalidate()
             assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            allowCleanup.countDown()
             assertTrue(cleaned.await(5, TimeUnit.SECONDS))
             assertEquals(1, identity.reads)
             assertEquals(1, control.reads)
         } finally {
+            allowCleanup.countDown()
             startup.close()
         }
     }
@@ -347,13 +355,17 @@ class PluginOnlyStartupTest {
     fun `runtime failure fences further admission and retains uncertainty`() {
         val executor = Executors.newSingleThreadExecutor()
         val cleaned = CountDownLatch(1)
+        val allowCleanup = CountDownLatch(1)
         lateinit var failed: () -> Unit
         lateinit var admit: (() -> Unit) -> Unit
         val startup = PluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, gate, onFailure ->
             admit = gate
             failed = onFailure
             admit {}
-            engine { cleaned.countDown() }
+            engine {
+                assertTrue(allowCleanup.await(5, TimeUnit.SECONDS))
+                cleaned.countDown()
+            }
         }, executor)
         try {
             startup.initialize(123, "host", extras(Identity()), Control())
@@ -363,9 +375,159 @@ class PluginOnlyStartupTest {
             failed()
             assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
             assertThrows(IllegalStateException::class.java) { admit { fail("Unexpected native admission") } }
+            allowCleanup.countDown()
             assertTrue(cleaned.await(5, TimeUnit.SECONDS))
         } finally {
+            allowCleanup.countDown()
             startup.close()
+        }
+    }
+
+    @Test
+    fun `recovery remains dirty until transport drains and engine closes`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val prefs = RuntimeEnvironment.getApplication()
+            .getSharedPreferences("direct-cleanup-persistence-test", Context.MODE_PRIVATE)
+        assertTrue(prefs.edit().clear().putString("runtime_ownership_state", "clean").commit())
+        val fence = DurableRecoveryFence(prefs)
+        val unregistering = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val host = Transport().apply {
+            unregister = {
+                unregistering.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+                TransportResultParcel(TransportResultCode.ACCEPTED)
+            }
+        }
+        val startup = PluginOnlyStartup({ true }, { _, _ -> true }, fence, { _, _, admit, _ ->
+            admit {}
+            engine { closed.countDown() }
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity(), transport = host), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.invalidate()
+            assertTrue(unregistering.await(5, TimeUnit.SECONDS))
+            assertFalse(fence.canBegin())
+            assertFalse(DurableRecoveryFence(prefs).canBegin())
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            assertEquals(1L, closed.count)
+            release.countDown()
+            executor.submit {}.get(10, TimeUnit.SECONDS)
+            assertEquals(0L, closed.count)
+            assertTrue(fence.canBegin())
+            assertTrue(DurableRecoveryFence(prefs).canBegin())
+            assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
+        } finally {
+            release.countDown()
+            startup.close()
+        }
+    }
+
+    @Test
+    fun `failed unregister or engine close keeps recovery dirty`() {
+        for (failUnregister in listOf(true, false)) {
+            val executor = Executors.newSingleThreadExecutor()
+            val fence = FakeRecoveryFence()
+            val host = Transport().apply {
+                if (failUnregister) unregister = { TransportResultParcel(TransportResultCode.UNAVAILABLE) }
+            }
+            val startup = PluginOnlyStartup({ true }, { _, _ -> true }, fence, { _, _, admit, _ ->
+                admit {}
+                engine { if (!failUnregister) throw IllegalStateException("synthetic close failure") }
+            }, executor)
+            try {
+                startup.initialize(123, "host", extras(Identity(), transport = host), Control())
+                startup.start()
+                executor.submit {}.get(5, TimeUnit.SECONDS)
+                startup.invalidate()
+                executor.submit {}.get(10, TimeUnit.SECONDS)
+                assertFalse(fence.canBegin())
+                assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            } finally {
+                startup.close()
+            }
+        }
+    }
+
+    @Test
+    fun `transport drain timeout leaves fence dirty even after late unregister`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val fence = FakeRecoveryFence()
+        val unregistering = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val host = Transport().apply {
+            unregister = {
+                unregistering.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+                TransportResultParcel(TransportResultCode.ACCEPTED)
+            }
+        }
+        val startup = PluginOnlyStartup({ true }, { _, _ -> true }, fence, { _, _, admit, _ ->
+            admit {}
+            engine()
+        }, executor, 1_000)
+        try {
+            startup.initialize(123, "host", extras(Identity(), transport = host), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.invalidate()
+            assertTrue(unregistering.await(5, TimeUnit.SECONDS))
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertFalse(fence.canBegin())
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            release.countDown()
+            assertFalse(fence.canBegin())
+        } finally {
+            release.countDown()
+            startup.close()
+        }
+    }
+
+    @Test
+    fun `revocation fences in flight host publication before recovery`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val fence = FakeRecoveryFence()
+        val host = Transport()
+        val publishing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val startup = PluginOnlyStartup({ true }, { _, _ -> true }, fence, { _, _, admit, _ ->
+            admit {}
+            object : PluginOnlyEngine {
+                override fun publish(xml: String, valid: () -> Boolean) {
+                    publishing.countDown()
+                    assertTrue(release.await(5, TimeUnit.SECONDS))
+                    check(valid())
+                }
+                override fun close() = Unit
+            }
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity(), transport = host), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            ShadowBinder.setCallingUid(123)
+            val request = TransportSendRequestParcel(
+                "synthetic-session", PluginOnlyPliTransport.CHANNEL,
+                TransportMessageParcel("in-flight", TransportPayloadKind.COT_XML_UTF8,
+                    "<event/>".toByteArray(), "synthetic-watch"),
+                System.currentTimeMillis() + 60_000,
+            )
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request).code)
+            assertTrue(publishing.await(5, TimeUnit.SECONDS))
+            startup.invalidate()
+            assertFalse(fence.canBegin())
+            release.countDown()
+            executor.submit {}.get(10, TimeUnit.SECONDS)
+            assertNull(host.deliveries.poll())
+            assertFalse(fence.canBegin())
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+        } finally {
+            release.countDown()
+            startup.close()
+            ShadowBinder.reset()
         }
     }
 
@@ -385,7 +547,8 @@ class PluginOnlyStartupTest {
             }
         }
         val executor = Executors.newSingleThreadExecutor()
-        val startup = PluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+        val fence = FakeRecoveryFence()
+        val startup = PluginOnlyStartup({ true }, { _, _ -> true }, fence, { _, _, admit, _ ->
             admit {}
             engine()
         }, executor)
@@ -395,6 +558,7 @@ class PluginOnlyStartupTest {
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             executor.submit {}.get(10, TimeUnit.SECONDS)
             assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            assertFalse(fence.canBegin())
             release.countDown()
             assertTrue(finished.await(5, TimeUnit.SECONDS))
             ShadowBinder.setCallingUid(123)
@@ -430,11 +594,15 @@ class PluginOnlyStartupTest {
         ShadowBinder.setCallingUid(123)
         val started = CountDownLatch(1)
         val cleaned = CountDownLatch(1)
+        val allowCleanup = CountDownLatch(1)
         val executor = Executors.newSingleThreadExecutor()
         val startup = PluginOnlyStartup({ true }, { uid, pkg -> uid == 123 && pkg == "host" },
             FakeRecoveryFence(), { _, _, admit, _ ->
                 admit { started.countDown() }
-                engine { cleaned.countDown() }
+                engine {
+                    assertTrue(allowCleanup.await(5, TimeUnit.SECONDS))
+                    cleaned.countDown()
+                }
             }, executor)
         val lifecycle = PluginLifecycleMachine().apply { dispatch(PluginLifecycleEvent.BIND_ATTACHED) }
         val binder = DittoPluginBinder(app, lifecycle, pluginOnly = startup)
@@ -448,8 +616,10 @@ class PluginOnlyStartupTest {
             binder.stopPlugin()
             assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
             assertEquals("Ditto runtime state uncertain", binder.status.message)
+            allowCleanup.countDown()
             assertTrue(cleaned.await(5, TimeUnit.SECONDS))
         } finally {
+            allowCleanup.countDown()
             binder.close()
             ShadowBinder.reset()
         }
