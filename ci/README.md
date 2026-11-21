@@ -44,12 +44,13 @@ if ($LASTEXITCODE -eq 0) { java -cp .gradle\version-tests WearVersionTest }
 ## Pinned plugin SDK
 
 `prepare_pinned_plugin_sdk.sh` fetches core commit
-`7622ebeca550ee8986dfbea0d56ade03da039fb8` and builds its pinned combined
+`86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3` and builds its pinned combined
 SDK and host-services SDK. It verifies platform SDK hashes and host contract
-classes before publishing either AAR. The core builder restricts the job token
-to the SDK fetch and clears it before SDK checkout and Gradle; this wrapper also
-keeps it out of core checkout and host Gradle. Failed preparation removes
-both outputs and temporary inputs.
+classes before publishing either AAR. On Linux, the core builder normalizes
+supported ZIP file modes before enforcing the unchanged full SDK hash. The core
+builder restricts the job token to the SDK fetch and clears it before SDK
+checkout and Gradle; this wrapper also keeps it out of core checkout and host
+Gradle. Failed preparation removes both outputs and temporary inputs.
 
 Run the isolated transition checks with verified Linux SDK and host AARs:
 

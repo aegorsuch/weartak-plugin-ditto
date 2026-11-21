@@ -4,7 +4,7 @@ set -eu
 umask 077
 
 PROJECT_ROOT="${CI_PROJECT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
-CORE_BUILDER_COMMIT="7622ebeca550ee8986dfbea0d56ade03da039fb8"
+CORE_BUILDER_COMMIT="86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3"
 CORE_REPOSITORY="https://git.tak.gov/core/weartak-core/wearos-tak-civ.git"
 
 mkdir -p "$PROJECT_ROOT/.gradle"
@@ -65,6 +65,7 @@ git -C "$CORE_ROOT" remote add origin "$CORE_REPOSITORY"
 INPUTS="
 ci/build_plugin_sdk.sh
 ci/build_plugin_sdk.py
+ci/NormalizeSdkAarModes.java
 ci/plugin-sdk.json
 ci/plugin-sdk-transport/.gitattributes
 ci/plugin-sdk-transport/overlay-source.sha256

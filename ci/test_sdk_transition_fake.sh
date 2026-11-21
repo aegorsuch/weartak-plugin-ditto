@@ -19,6 +19,7 @@ cat > "$WORK/bin/git" <<'EOF'
 case " $* " in
     *' fetch '*)
         [ "${CI_JOB_TOKEN:-}" = synthetic-token ] || exit 1
+        case " $* " in *' 86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3 '*) ;; *) exit 1 ;; esac
         [ -n "${GIT_ASKPASS:-}" ] || exit 1
         [ "${GIT_TRACE:-}" = "" ] || exit 1
         [ "${GIT_CONFIG_GLOBAL:-}" = /dev/null ] || exit 1
@@ -28,6 +29,7 @@ case " $* " in
     *' checkout '*)
         [ -z "${CI_JOB_TOKEN:-}" ] || exit 1
         [ -z "${job_token:-}" ] || exit 1
+        case " $* " in *' ci/NormalizeSdkAarModes.java '*) ;; *) exit 1 ;; esac
         mkdir -p "$2/ci" "$2/weartak-plugin-host-services-sdk"
         cp "$TEST_WORK/builder" "$2/ci/build_plugin_sdk.sh"
         touch "$2/ci/plugin-sdk.json"
