@@ -16,7 +16,16 @@ case " $* " in
     *' init '*)
         [ -z "${GIT_CONFIG_VALUE_0:-}" ] || exit 1
         ;;
+    *' config --get-urlmatch '*)
+        [ "${GIT_CONFIG_KEY_0:-}" = 'http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader' ] || exit 1
+        if [ -f "$fixture/bad_header" ]; then echo wrong; exit 0; fi
+        printf '%s\n' "$GIT_CONFIG_VALUE_0"
+        ;;
     *' ls-remote '*)
+        if [ -z "${GIT_CONFIG_VALUE_0:-}" ]; then
+            [ -f "$fixture/allow_anon" ] && exit 0
+            exit 1
+        fi
         [ "${GIT_CONFIG_KEY_0:-}" = 'http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader' ] || exit 1
         invalid="Authorization: Basic $(printf 'gitlab-ci-token:invalid-probe-token-not-a-credential' | base64 | tr -d '\r\n')"
         if [ "${GIT_CONFIG_VALUE_0:-}" = "$invalid" ]; then
@@ -28,14 +37,20 @@ case " $* " in
         if [ -f "$fixture/fail_access" ]; then echo synthetic-secret >&2; exit 1; fi
         ;;
     *' fetch '*)
-        [ -n "${GIT_CONFIG_VALUE_0:-}" ] || exit 1
+        if [ -z "${GIT_CONFIG_VALUE_0:-}" ]; then
+            [ -f "$fixture/allow_anon" ] && exit 0
+            exit 1
+        fi
         case " $* " in *' https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git 35b294158c60ab455eb27ad7e69407efc6a6affc '*) ;; *) exit 1 ;; esac
         if [ -f "$fixture/fail_fetch" ]; then echo synthetic-secret >&2; exit 1; fi
         ;;
     *' rev-parse '*)
         [ -z "${GIT_CONFIG_VALUE_0:-}" ] || exit 1
         if [ -f "$fixture/bad_commit" ]; then echo bad; exit; fi
-        printf '%s\n' 35b294158c60ab455eb27ad7e69407efc6a6affc
+        case " $* " in
+            *' FETCH_HEAD^{tree} '*) echo 6b6f54f99266a1a172e3e0b04a8f74402cbf54a9 ;;
+            *) echo 35b294158c60ab455eb27ad7e69407efc6a6affc ;;
+        esac
         ;;
     *) exit 1 ;;
 esac
@@ -49,19 +64,27 @@ run_probe() {
 }
 
 output=$(run_probe 2>&1)
-[ "$output" = 'SDK repository and pinned commit accessible with plugin job token.' ]
+[ "$output" = "Clean unauthenticated SDK HEAD access failed.
+SDK repository and pinned commit accessible with plugin job token." ]
 case "$output" in *synthetic-secret*) exit 1;; esac
 
-for failure in invalid access fetch commit; do
+touch "$WORK/bin/allow_anon" "$WORK/bin/allow_invalid"
+if run_probe >"$WORK/output" 2>&1; then exit 1; fi
+grep -q 'Clean unauthenticated SDK commit and tree verified.' "$WORK/output"
+grep -q 'SDK repository permits access without a valid token' "$WORK/output"
+rm "$WORK/bin/allow_anon" "$WORK/bin/allow_invalid"
+
+for failure in invalid header access fetch commit; do
     case "$failure" in
         invalid) marker=allow_invalid; expected='SDK repository permits access without a valid token; authentication is unproven.' ;;
+        header) marker=bad_header; expected='SDK repository access probe failed.' ;;
         access) marker=fail_access; expected='SDK repository access probe failed.' ;;
         fetch) marker=fail_fetch; expected='SDK repository reachable, but pinned commit fetch failed.' ;;
-        commit) marker=bad_commit; expected='SDK fetched commit verification failed.' ;;
+        commit) marker=bad_commit; expected='SDK fetched commit or tree verification failed.' ;;
     esac
     touch "$WORK/bin/$marker"
     if run_probe >"$WORK/output" 2>&1; then exit 1; fi
-    [ "$(cat "$WORK/output")" = "$expected" ]
+    grep -Fxq "$expected" "$WORK/output"
     if grep -q 'synthetic-secret' "$WORK/output"; then exit 1; fi
     [ -z "$(ls -A "$WORK/tmp")" ]
     rm "$WORK/bin/$marker"
