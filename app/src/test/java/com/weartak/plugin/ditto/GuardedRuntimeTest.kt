@@ -5,6 +5,9 @@ import android.os.Binder
 import android.os.IBinder
 import com.weartak.plugin.sdk.ditto.v1.DittoContractV1
 import com.weartak.plugin.sdk.ditto.v1.IDittoHostControlV1
+import com.weartak.plugin.sdk.community.v1.CommunityIdentityContract
+import com.weartak.plugin.sdk.community.v1.ICommunityIdentityControlV1
+import android.os.Bundle
 import com.weartak.plugin.sdk.dittoruntime.DittoRuntimeResultCode
 import com.weartak.plugin.sdk.dittoruntime.DittoRuntimeState
 import org.junit.After
@@ -14,6 +17,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBinder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31])
@@ -50,7 +56,11 @@ class GuardedRuntimeTest {
     private fun setup(handle: FakeHandle, recovery: Boolean = true, provisioned: Boolean = true):
         Pair<DittoRuntimeBinder, TrackerDittoOwnership> {
         ShadowBinder.setCallingUid(123)
-        val runtime = GuardedRuntime(GuardedRuntimeFactory { handle }, RuntimeProvisioning { provisioned }, FakeRecoveryFence(recovery))
+        val runtime = GuardedRuntime(
+            GuardedRuntimeFactory { handle },
+            RuntimeProvisioning { if (provisioned) UnspecifiedRuntimeInputs else null },
+            FakeRecoveryFence(recovery),
+        )
         val owner = TrackerDittoOwnership({ it == 123 }, runtime)
         return DittoRuntimeBinder(owner, runtime) to owner
     }
@@ -135,7 +145,7 @@ class GuardedRuntimeTest {
         ShadowBinder.setCallingUid(123)
         val runtime = GuardedRuntime(
             GuardedRuntimeFactory { throw IllegalStateException("synthetic") },
-            RuntimeProvisioning { true },
+            RuntimeProvisioning { UnspecifiedRuntimeInputs },
             FakeRecoveryFence(),
         )
         val owner = TrackerDittoOwnership({ it == 123 }, runtime)
@@ -182,7 +192,7 @@ class GuardedRuntimeTest {
         var opens = 0
         val runtime = GuardedRuntime(
             GuardedRuntimeFactory { opens++; handle },
-            RuntimeProvisioning { session.die(); true },
+            RuntimeProvisioning { session.die(); UnspecifiedRuntimeInputs },
             FakeRecoveryFence(),
         )
         val owner = TrackerDittoOwnership({ it == 123 }, runtime)
@@ -200,7 +210,7 @@ class GuardedRuntimeTest {
         val handle = FakeHandle()
         val runtime = GuardedRuntime(
             GuardedRuntimeFactory { session.die(); handle },
-            RuntimeProvisioning { true },
+            RuntimeProvisioning { UnspecifiedRuntimeInputs },
             FakeRecoveryFence(),
         )
         val owner = TrackerDittoOwnership({ it == 123 }, runtime)
@@ -209,5 +219,113 @@ class GuardedRuntimeTest {
         assertEquals(DittoRuntimeResultCode.INACTIVE_LEASE, binder.start(session, lease.generation).code)
         assertEquals(listOf("workers", "close"), handle.calls)
         assertEquals(DittoContractV1.LEASE_UNCERTAIN, binder.acquire(Session(), host).status)
+    }
+
+    @Test
+    fun `blocked host read does not block release or allow stale startup`() {
+        for (kill in listOf(false, true)) {
+            ShadowBinder.setCallingUid(123)
+            val entered = CountDownLatch(1)
+            val unblock = CountDownLatch(1)
+            val handle = FakeHandle()
+            var opens = 0
+            val control = object : ICommunityIdentityControlV1.Stub() {
+                override fun getVersion() = CommunityIdentityContract.VERSION
+                override fun readCommunityIdentity(): Bundle {
+                    entered.countDown()
+                    check(unblock.await(5, TimeUnit.SECONDS))
+                    return Bundle().apply {
+                        putString(CommunityIdentityContract.KEY_STATUS, CommunityIdentityContract.OK)
+                        putString(CommunityIdentityContract.KEY_IDENTITY, "c3ludGhldGlj")
+                    }
+                }
+            }
+            val runtime = GuardedRuntime(
+                GuardedRuntimeFactory { opens++; handle },
+                RuntimeProvisioning { lease ->
+                    check(lease.valid())
+                    val response = control.readCommunityIdentity()
+                    if (lease.valid() && response.getString(CommunityIdentityContract.KEY_STATUS) == CommunityIdentityContract.OK) {
+                        UnspecifiedRuntimeInputs
+                    } else null
+                },
+                FakeRecoveryFence(),
+            )
+            val owner = TrackerDittoOwnership({ it == 123 }, runtime)
+            val binder = DittoRuntimeBinder(owner, runtime)
+            val session = Session()
+            val lease = binder.acquire(session, host)
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                val start = pool.submit<Int> {
+                    ShadowBinder.setCallingUid(123)
+                    binder.start(session, lease.generation).code
+                }
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                val revoke = pool.submit<Int> {
+                    ShadowBinder.setCallingUid(123)
+                    if (kill) {
+                        session.die()
+                        DittoContractV1.LEASE_STALE
+                    } else {
+                        binder.release(session, lease.generation).status
+                    }
+                }
+                assertEquals(
+                    if (kill) DittoContractV1.LEASE_STALE else DittoContractV1.LEASE_STOPPED,
+                    revoke.get(2, TimeUnit.SECONDS).toInt(),
+                )
+                unblock.countDown()
+                assertEquals(DittoRuntimeResultCode.INACTIVE_LEASE, start.get(5, TimeUnit.SECONDS).toInt())
+                assertEquals(0, opens)
+                assertTrue(handle.calls.isEmpty())
+            } finally {
+                unblock.countDown()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun `stale generation and provisioning failures never open runtime`() {
+        ShadowBinder.setCallingUid(123)
+        var reads = 0
+        var opens = 0
+        val runtime = GuardedRuntime(
+            GuardedRuntimeFactory { opens++; FakeHandle() },
+            RuntimeProvisioning { reads++; throw IllegalStateException("synthetic") },
+            FakeRecoveryFence(),
+        )
+        val binder = DittoRuntimeBinder(TrackerDittoOwnership({ it == 123 }, runtime), runtime)
+        val session = Session()
+        val lease = binder.acquire(session, host)
+        assertEquals(DittoRuntimeResultCode.INACTIVE_LEASE, binder.start(session, lease.generation + 1).code)
+        assertEquals(0, reads)
+        assertEquals(DittoRuntimeResultCode.INTERNAL_ERROR, binder.start(session, lease.generation).code)
+        assertEquals(1, reads)
+        assertEquals(0, opens)
+        assertEquals(DittoContractV1.LEASE_STOPPED, binder.release(session, lease.generation).status)
+    }
+
+    @Test
+    fun `captured lease validation does not depend on callback caller uid`() {
+        ShadowBinder.setCallingUid(123)
+        val runtime = GuardedRuntime(
+            GuardedRuntimeFactory { FakeHandle() },
+            RuntimeProvisioning { lease ->
+                ShadowBinder.setCallingUid(999)
+                try {
+                    if (lease.valid()) UnspecifiedRuntimeInputs else null
+                } finally {
+                    ShadowBinder.setCallingUid(123)
+                }
+            },
+            FakeRecoveryFence(),
+        )
+        val binder = DittoRuntimeBinder(TrackerDittoOwnership({ it == 123 }, runtime), runtime)
+        val session = Session()
+        val lease = binder.acquire(session, host)
+        assertEquals(DittoRuntimeResultCode.OK, binder.start(session, lease.generation).code)
+        assertEquals(DittoContractV1.LEASE_STOPPED, binder.release(session, lease.generation).status)
     }
 }

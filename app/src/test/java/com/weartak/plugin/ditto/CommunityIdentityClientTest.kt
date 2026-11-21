@@ -113,6 +113,8 @@ class CommunityIdentityClientTest {
         val padded = listOf(
             Base64.encodeToString(byteArrayOf(0xfb.toByte()), Base64.URL_SAFE or Base64.NO_WRAP),
             Base64.encodeToString(byteArrayOf(0xfb.toByte(), 0xff.toByte()), Base64.URL_SAFE or Base64.NO_WRAP),
+            " \n${Base64.encodeToString(byteArrayOf(0xfb.toByte()), Base64.URL_SAFE or Base64.NO_WRAP)}\t ",
+            "c3lu\ndGhldGlj",
         )
         assertTrue(padded[0].endsWith("=="))
         assertTrue(padded[1].endsWith("=") && !padded[1].endsWith("=="))

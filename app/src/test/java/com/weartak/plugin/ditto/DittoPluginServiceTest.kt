@@ -27,6 +27,8 @@ import com.weartak.plugin.sdk.lifecycle.PluginLifecycleMachine
 import com.weartak.plugin.sdk.model.PluginInitParcel
 import com.weartak.plugin.sdk.model.PluginLifecycleState
 import com.weartak.plugin.sdk.model.SettingsApplyMode
+import com.weartak.plugin.sdk.ditto.v1.DittoContractV1
+import com.weartak.plugin.sdk.ditto.v1.IDittoHostControlV1
 import com.weartak.plugin.sdk.routestatus.RouteConnectionState
 import com.weartak.plugin.sdk.routestatus.RouteStatusContract
 import com.weartak.plugin.sdk.routestatus.RouteStatusResultCode
@@ -269,6 +271,45 @@ class DittoPluginServiceTest {
         binder.shutdownPlugin()
         binder.initializePluginV2(init(), null, null)
         assertEquals(PluginLifecycleState.SHUTDOWN, binder.getStatus().state)
+    }
+
+    @Test
+    fun `lifecycle acknowledges only negotiated live lease and clears on stop`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val owner = TrackerDittoOwnership({ it == hostUid }, object : TrackerOwnershipRuntime {
+            override fun canAcquireLease() = true
+            override fun stopAndProveStopped() = true
+        })
+        val profile = DittoPliProfile(owner)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val binder = DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle, pliProfile = profile)
+        val session = Binder()
+        val control = object : IDittoHostControlV1.Stub() {
+            override fun quiesceBundledEngine() = true
+        }
+        try {
+            binder.initializePluginV2(init(), null, null)
+            assertFalse(binder.getStatus().extras.containsKey(DittoPliProfile.PROFILE))
+            val lease = owner.acquire(session, control)
+            assertEquals(DittoContractV1.LEASE_ACQUIRED, lease.status)
+            val request = init().copy(hostExtras = Bundle().apply {
+                putInt(DittoPliProfile.PROFILE, 1)
+                putBinder(DittoPliProfile.SESSION, session)
+                putLong(DittoPliProfile.GENERATION, lease.generation)
+            })
+            binder.initializePluginV2(request, null, null)
+            val extras = binder.getStatus().extras
+            assertEquals(1, extras.getInt(DittoPliProfile.PROFILE))
+            assertSame(session, extras.getBinder(DittoPliProfile.SESSION))
+            assertEquals(lease.generation, extras.getLong(DittoPliProfile.GENERATION))
+            binder.stopPlugin()
+            assertFalse(binder.getStatus().extras.containsKey(DittoPliProfile.PROFILE))
+            assertEquals(DittoContractV1.LEASE_STOPPED, owner.release(session, lease.generation).status)
+        } finally {
+            binder.close()
+        }
     }
 
     @Test

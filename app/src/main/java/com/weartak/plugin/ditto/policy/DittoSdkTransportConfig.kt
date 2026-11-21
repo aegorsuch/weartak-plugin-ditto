@@ -5,6 +5,15 @@ package com.weartak.plugin.ditto.policy
 import live.ditto.transports.DittoTransportConfig
 
 internal object DittoSdkTransportConfig {
+    fun initialize(config: DittoTransportConfig): Set<String> {
+        val endpoints = config.connect.websocketUrls.toSet()
+        config.peerToPeer.bluetoothLe.enabled = false
+        config.peerToPeer.wifiAware.enabled = false
+        config.peerToPeer.lan.enabled = false
+        config.connect.websocketUrls = mutableSetOf()
+        return endpoints
+    }
+
     fun apply(
         config: DittoTransportConfig,
         wifiAwareSupported: Boolean,

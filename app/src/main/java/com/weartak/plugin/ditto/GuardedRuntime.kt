@@ -2,17 +2,27 @@
 package com.weartak.plugin.ditto
 
 import android.util.Log
+import com.weartak.plugin.ditto.document.InvalidPliException
 import com.weartak.plugin.sdk.dittoruntime.DittoRuntimeResultCode
 import com.weartak.plugin.sdk.dittoruntime.DittoRuntimeState
 import com.weartak.plugin.sdk.dittoruntime.model.DittoRuntimeResultParcel
 import com.weartak.plugin.sdk.dittoruntime.model.DittoRuntimeStatusParcel
 
 internal fun interface RuntimeProvisioning {
-    fun available(): Boolean
+    // Read-only: recheck the captured lease before and after every outbound read.
+    fun prepare(lease: TrackerDittoOwnership.LeaseSnapshot): PreparedRuntime?
+}
+
+internal interface PreparedRuntime {
+    fun valid(): Boolean
+}
+
+internal object UnspecifiedRuntimeInputs : PreparedRuntime {
+    override fun valid() = true
 }
 
 internal fun interface GuardedRuntimeFactory {
-    fun open(): GuardedRuntimeHandle
+    fun open(prepared: PreparedRuntime): GuardedRuntimeHandle
 }
 
 internal interface GuardedRuntimeHandle {
@@ -21,12 +31,16 @@ internal interface GuardedRuntimeHandle {
     fun close(): Boolean
 }
 
+internal interface GuardedPliRuntimeHandle : GuardedRuntimeHandle {
+    fun publishPli(xml: String, leaseValid: () -> Boolean): Boolean
+}
+
 internal class GuardedRuntime(
     private val factory: GuardedRuntimeFactory?,
     private val provisioning: RuntimeProvisioning?,
     private val recoveryFence: RecoveryFence,
 ) : TrackerOwnershipRuntime {
-    private enum class State { IDLE, STARTING, READY, STOPPING, STOPPED, UNCERTAIN }
+    private enum class State { IDLE, PREPARING, STARTING, READY, STOPPING, STOPPED, UNCERTAIN }
 
     private var state = State.IDLE
     private var handle: GuardedRuntimeHandle? = null
@@ -46,31 +60,33 @@ internal class GuardedRuntime(
     override fun abortAcquisition(): Boolean = stopAndProveStopped()
 
     @Synchronized
-    fun start(leaseValid: () -> Boolean): DittoRuntimeResultParcel {
-        if (state != State.IDLE) return unavailable()
-        val source = provisioning ?: return unavailable()
-        val opener = factory ?: return unavailable()
-        if (!recoveryFence.isCurrentAttemptDirty() || !leaseValid()) return unavailable()
-        val provisioned = try {
-            source.available()
-        } catch (error: Exception) {
-            if (error is InterruptedException) Thread.currentThread().interrupt()
-            Log.w(TAG, "Runtime provisioning check failed")
-            return unavailable()
+    fun beginPreparation(leaseValid: () -> Boolean): RuntimeProvisioning? {
+        if (state != State.IDLE || factory == null || !recoveryFence.isCurrentAttemptDirty() || !leaseValid()) return null
+        val source = provisioning ?: return null
+        state = State.PREPARING
+        return source
+    }
+
+    @Synchronized
+    fun finishPreparation(prepared: PreparedRuntime?, failed: Boolean, leaseValid: () -> Boolean): DittoRuntimeResultParcel {
+        if (state != State.PREPARING || !leaseValid()) return unavailable()
+        if (prepared == null || failed || !prepared.valid()) {
+            state = State.IDLE
+            return if (failed) error() else unavailable()
         }
-        if (!provisioned || state != State.IDLE || !leaseValid()) return unavailable()
+        val opener = factory ?: return unavailable()
         state = State.STARTING
         val opened = try {
-            opener.open().also { handle = it }
+            opener.open(prepared).also { handle = it }
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             state = State.UNCERTAIN
             Log.w(TAG, "Runtime creation failed; shutdown cannot be proven")
             return error()
         }
-        if (state != State.STARTING || !leaseValid()) {
+        if (state != State.STARTING || !leaseValid() || !prepared.valid()) {
             val alreadyUncertain = state != State.STARTING
-            closeHandle(allowClean = !alreadyUncertain)
+            closeHandle(allowClean = !alreadyUncertain && leaseValid())
             return error()
         }
         val started = try {
@@ -80,9 +96,9 @@ internal class GuardedRuntime(
             Log.w(TAG, "Runtime start failed")
             false
         }
-        if (state != State.STARTING || !started || !leaseValid()) {
+        if (state != State.STARTING || !started || !leaseValid() || !prepared.valid()) {
             val alreadyUncertain = state != State.STARTING
-            closeHandle(allowClean = !alreadyUncertain)
+            closeHandle(allowClean = !alreadyUncertain && leaseValid())
             return error()
         }
         state = State.READY
@@ -100,6 +116,26 @@ internal class GuardedRuntime(
     }
 
     @Synchronized
+    fun publishPli(xml: String?, leaseValid: () -> Boolean): DittoRuntimeResultParcel {
+        if (state != State.READY || !leaseValid()) return unavailable()
+        val active = handle as? GuardedPliRuntimeHandle ?: return unavailable()
+        if (xml == null) return DittoRuntimeResultParcel(DittoRuntimeResultCode.INVALID_ARGUMENT, null)
+        return try {
+            if (active.publishPli(xml, leaseValid)) {
+                DittoRuntimeResultParcel(DittoRuntimeResultCode.OK, null)
+            } else {
+                unavailable()
+            }
+        } catch (_: InvalidPliException) {
+            DittoRuntimeResultParcel(DittoRuntimeResultCode.INVALID_ARGUMENT, null)
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            Log.w(TAG, "PLI publication failed")
+            error()
+        }
+    }
+
+    @Synchronized
     fun stop(): DittoRuntimeResultParcel {
         if (state != State.READY && state != State.STOPPED) return unavailable()
         return if (stopAndProveStopped()) {
@@ -110,7 +146,7 @@ internal class GuardedRuntime(
     @Synchronized
     override fun stopAndProveStopped(): Boolean {
         when (state) {
-            State.IDLE -> {
+            State.IDLE, State.PREPARING -> {
                 val clean = recoveryFence.markCleanAfterLocalShutdown()
                 state = if (clean) State.STOPPED else State.UNCERTAIN
                 return clean

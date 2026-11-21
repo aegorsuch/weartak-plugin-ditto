@@ -7,7 +7,7 @@ internal interface DittoRuntimeHandle : SyncStartCall, SyncStopCall {
     fun close()
 }
 
-internal class DittoSdkRuntimeHandle(private val ditto: Ditto) : DittoRuntimeHandle {
+internal class DittoSdkRuntimeHandle(internal val ditto: Ditto) : DittoRuntimeHandle {
     override fun startSync() {
         ditto.startSync()
     }

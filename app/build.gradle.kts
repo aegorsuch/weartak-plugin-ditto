@@ -231,7 +231,6 @@ android {
             }
         }
     }
-    sourceSets.getByName("test").java.srcDir("src/sdkAdapter/java")
 }
 
 val compileDittoTestFake by tasks.registering(JavaCompile::class) {

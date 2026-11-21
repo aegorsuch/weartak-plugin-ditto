@@ -85,7 +85,7 @@ class DittoHostTrustTest {
                 override fun stopWorkersAndJoin(): Boolean { calls += "workers"; return true }
                 override fun close(): Boolean { calls += "close"; return true }
             }
-        }, RuntimeProvisioning { true }, FakeRecoveryFence())
+        }, RuntimeProvisioning { UnspecifiedRuntimeInputs }, FakeRecoveryFence())
         val owner = TrackerDittoOwnership(trust::matches, runtime)
         val binder = DittoRuntimeBinder(owner, runtime)
         val session = Binder()

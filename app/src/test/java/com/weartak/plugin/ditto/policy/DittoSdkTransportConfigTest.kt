@@ -8,6 +8,31 @@ import org.junit.Test
 
 class DittoSdkTransportConfigTest {
     @Test
+    fun `initial config disables unobserved transports and retains websocket defaults`() {
+        val config = DittoTransportConfig::class.java.getConstructor().newInstance()
+        config.peerToPeer.bluetoothLe.enabled = true
+        config.peerToPeer.wifiAware.enabled = true
+        config.peerToPeer.lan.enabled = true
+        config.connect.websocketUrls = mutableSetOf("wss://example.invalid/sync")
+        config.connect.retryIntervalMs = 12_345
+
+        val defaults = DittoSdkTransportConfig.initialize(config)
+        assertFalse(config.peerToPeer.bluetoothLe.enabled)
+        assertFalse(config.peerToPeer.wifiAware.enabled)
+        assertFalse(config.peerToPeer.lan.enabled)
+        assertTrue(config.connect.websocketUrls.isEmpty())
+        assertEquals(setOf("wss://example.invalid/sync"), defaults)
+        assertEquals(12_345L, config.connect.retryIntervalMs)
+        DittoSdkTransportConfig.apply(config, true, true, true, defaults)
+        assertTrue(config.peerToPeer.wifiAware.enabled)
+        assertTrue(config.peerToPeer.lan.enabled)
+        assertEquals(defaults, config.connect.websocketUrls)
+        assertFalse(config.peerToPeer.bluetoothLe.enabled)
+        config.connect.websocketUrls.clear()
+        assertEquals(setOf("wss://example.invalid/sync"), defaults)
+    }
+
+    @Test
     fun `SDK config follows network changes without altering BLE and other settings`() {
         val config = DittoTransportConfig::class.java.getConstructor().newInstance()
         config.peerToPeer.bluetoothLe.enabled = true

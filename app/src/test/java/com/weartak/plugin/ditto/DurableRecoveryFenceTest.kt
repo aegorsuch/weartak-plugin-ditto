@@ -67,7 +67,7 @@ class DurableRecoveryFenceTest {
             override fun stopWorkersAndJoin() = true
             override fun close() = false
         }
-        val runtime = GuardedRuntime(GuardedRuntimeFactory { handle }, RuntimeProvisioning { true }, fence)
+        val runtime = GuardedRuntime(GuardedRuntimeFactory { handle }, RuntimeProvisioning { UnspecifiedRuntimeInputs }, fence)
         val owner = TrackerDittoOwnership({ it == 123 }, runtime)
         val binder = DittoRuntimeBinder(owner, runtime)
         val session = Binder()

@@ -63,8 +63,7 @@ These checks use synthetic credentials and do not establish live CI access.
 ## Release readiness
 
 This consumer is not production-ready merely because canonical version resolution
-works. The current TAK.gov default is feature branch
-`aegorsuch-weartak-313-ditto-plugin-extraction`, not a stable release branch.
+works. The current TAK.gov default is `main`.
 Existing signing checks and protected default-branch restrictions remain required.
 There is no release or mirror publisher: the signed job only retains expiring CI
 artifacts. No project settings, token allowlists, credentials, or publishing

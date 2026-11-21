@@ -9,6 +9,9 @@ import com.weartak.plugin.sdk.ditto.v1.DittoContractV1
 import com.weartak.plugin.sdk.ditto.v1.DittoLeaseResultV1
 import com.weartak.plugin.sdk.ditto.v1.IDittoHostControlV1
 import com.weartak.plugin.sdk.ditto.v1.IDittoOwnershipV1
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 // A future runtime must not start before the lease and must prove complete shutdown.
 internal interface TrackerOwnershipRuntime {
@@ -23,10 +26,10 @@ internal class TrackerDittoOwnership(
     private val isTrusted: (Int) -> Boolean,
     private val runtime: TrackerOwnershipRuntime?,
 ) : IDittoOwnershipV1.Stub() {
-    private val lock = Any()
+    private val lock = ReentrantLock()
     private var nextGeneration = 0L
-    private var current: Lease? = null
-    private var uncertain = false
+    @Volatile private var current: Lease? = null
+    @Volatile private var uncertain = false
 
     private enum class Phase { ACQUIRING, OWNED, STOPPING }
 
@@ -36,27 +39,164 @@ internal class TrackerDittoOwnership(
         val host: IBinder,
         val generation: Long,
     ) {
-        var phase = Phase.ACQUIRING
-        var cancelled = false
+        @Volatile var phase = Phase.ACQUIRING
+        @Volatile var cancelled = false
+        private val nativeLock = Any()
+        private var nativeAdmissions = 0
+        private var nativeAdmissionClosed = false
+        private var nativeEverAdmitted = false
+        private var dependencyChanges = 0
+        private var dependencyEpoch = 0L
         val sessionDeath = IBinder.DeathRecipient { onDeath(this) }
         val hostDeath = IBinder.DeathRecipient { onDeath(this) }
+
+        fun nativeEpoch(): Long = synchronized(nativeLock) { dependencyEpoch }
+
+        fun nativeEpochValid(epoch: Long): Boolean = synchronized(nativeLock) {
+            current === this && phase == Phase.OWNED && !cancelled && !nativeAdmissionClosed &&
+                dependencyChanges == 0 && dependencyEpoch == epoch
+        }
+
+        fun <T> withNativeAdmission(epoch: Long, operation: () -> T): T {
+            synchronized(nativeLock) {
+                check(nativeEpochValid(epoch)) {
+                    "Inactive ownership lease"
+                }
+                nativeAdmissions++
+                nativeEverAdmitted = true
+            }
+            return try {
+                operation()
+            } finally {
+                synchronized(nativeLock) { nativeAdmissions-- }
+            }
+        }
+
+        fun beginDependencyChange(): AutoCloseable? = synchronized(nativeLock) {
+            if (current !== this) return@synchronized null
+            if (dependencyChanges == Int.MAX_VALUE) {
+                nativeAdmissionClosed = true
+                cancelled = true
+                uncertain = true
+                return@synchronized null
+            }
+            dependencyChanges++
+            advanceDependencyEpoch()
+            if (nativeEverAdmitted) {
+                nativeAdmissionClosed = true
+                cancelled = true
+                uncertain = true
+            }
+            val finished = AtomicBoolean(false)
+            AutoCloseable {
+                if (finished.compareAndSet(false, true)) {
+                    synchronized(nativeLock) {
+                        dependencyChanges--
+                        advanceDependencyEpoch()
+                    }
+                }
+            }
+        }
+
+        private fun advanceDependencyEpoch() {
+            if (dependencyEpoch == Long.MAX_VALUE) {
+                nativeAdmissionClosed = true
+                cancelled = true
+                uncertain = true
+            } else {
+                dependencyEpoch++
+            }
+        }
+
+        fun grantIfOpen(): Boolean = synchronized(nativeLock) {
+            if (nativeAdmissionClosed || cancelled) false else {
+                phase = Phase.OWNED
+                true
+            }
+        }
+
+        fun beginRevocation(): Boolean? = synchronized(nativeLock) {
+            if (current !== this) return@synchronized null
+            nativeAdmissionClosed = true
+            cancelled = true
+            if (nativeAdmissions != 0 || !lock.tryLock()) {
+                uncertain = true
+                false
+            } else {
+                true
+            }
+        }
+
+        fun detachIfCurrent() = synchronized(nativeLock) {
+            if (current === this) current = null
+        }
     }
 
-    fun available(): Boolean = synchronized(lock) {
+    fun available(): Boolean = lock.withLock {
         !uncertain && current == null && leaseAvailable()
     }
 
     fun isActive(session: IBinder?, generation: Long): Boolean {
         val uid = requireTracker()
-        return synchronized(lock) {
+        return lock.withLock {
             activeLease(uid, session, generation) != null
+        }
+    }
+
+    fun <T> serializeLeaseState(operation: () -> T): T = lock.withLock { operation() }
+
+    fun beginNativeDependencyChange(session: IBinder?, generation: Long): AutoCloseable? {
+        val lease = current ?: return null
+        if (lease.session != session || lease.generation != generation) return null
+        return lease.beginDependencyChange()
+    }
+
+    internal interface LeaseSnapshot {
+        val uid: Int
+        val session: IBinder
+        val generation: Long
+        fun belongsTo(owner: TrackerDittoOwnership): Boolean
+        fun valid(): Boolean
+        fun validForNative(): Boolean
+        fun <T> withNativeAdmission(operation: () -> T): T
+        fun <T> withLease(operation: (() -> Boolean) -> T): T?
+    }
+
+    fun captureLease(session: IBinder?, generation: Long): LeaseSnapshot? {
+        val uid = requireTracker()
+        return lock.withLock {
+            val lease = activeLease(uid, session, generation) ?: return@withLock null
+            val epoch = lease.nativeEpoch()
+            object : LeaseSnapshot {
+                override val uid = lease.uid
+                override val session = lease.session
+                override val generation = lease.generation
+                override fun belongsTo(owner: TrackerDittoOwnership) = owner === this@TrackerDittoOwnership
+                override fun valid(): Boolean = lock.withLock {
+                    activeLease(uid, session, generation) === lease && stillTrusted(uid)
+                }
+
+                override fun validForNative(): Boolean =
+                    lease.nativeEpochValid(epoch) &&
+                        lease.session.isBinderAlive && lease.host.isBinderAlive && stillTrusted(uid)
+
+                override fun <T> withNativeAdmission(operation: () -> T): T =
+                    lease.withNativeAdmission(epoch, operation)
+
+                override fun <T> withLease(operation: (() -> Boolean) -> T): T? = lock.withLock {
+                    if (!valid()) return@withLock null
+                    val result = operation(::valid)
+                    if (!valid()) onDeath(lease)
+                    if (valid()) result else null
+                }
+            }
         }
     }
 
     fun <T> withActiveLease(session: IBinder?, generation: Long, operation: (() -> Boolean) -> T): T? {
         val uid = requireTracker()
-        return synchronized(lock) {
-            val lease = activeLease(uid, session, generation) ?: return@synchronized null
+        return lock.withLock {
+            val lease = activeLease(uid, session, generation) ?: return@withLock null
             val valid = { activeLease(uid, session, generation) === lease && stillTrusted(uid) }
             val result = operation(valid)
             if (!valid()) onDeath(lease)
@@ -77,7 +217,7 @@ internal class TrackerDittoOwnership(
         val uid = requireTracker()
         if (session == null || host == null) return result(DittoContractV1.LEASE_UNAVAILABLE)
         val hostBinder = host.asBinder() ?: return result(DittoContractV1.LEASE_UNAVAILABLE)
-        val lease = synchronized(lock) {
+        val lease = lock.withLock {
             if (uncertain) return result(DittoContractV1.LEASE_UNCERTAIN)
             if (current != null) return result(DittoContractV1.LEASE_BUSY)
             if (!leaseAvailable() || nextGeneration == Long.MAX_VALUE) {
@@ -101,7 +241,7 @@ internal class TrackerDittoOwnership(
             return result(if (abandon(lease)) DittoContractV1.LEASE_UNAVAILABLE else DittoContractV1.LEASE_UNCERTAIN)
         }
 
-        val mayQuiesce = synchronized(lock) {
+        val mayQuiesce = lock.withLock {
             current === lease && !lease.cancelled && session.isBinderAlive && hostBinder.isBinderAlive
         }
         val quiesced = if (mayQuiesce) {
@@ -117,12 +257,11 @@ internal class TrackerDittoOwnership(
         } else {
             false
         }
-        val cleanupNeeded = synchronized(lock) {
+        val cleanupNeeded = lock.withLock {
             if (quiesced && current === lease && !lease.cancelled &&
                 session.isBinderAlive && hostBinder.isBinderAlive && stillTrusted(uid) &&
-                canCompleteLease()
+                canCompleteLease() && lease.grantIfOpen()
             ) {
-                lease.phase = Phase.OWNED
                 return result(DittoContractV1.LEASE_ACQUIRED, lease.generation)
             }
             if (quiesced && current === lease) {
@@ -140,36 +279,45 @@ internal class TrackerDittoOwnership(
 
     override fun release(session: IBinder?, generation: Long): DittoLeaseResultV1 {
         val uid = requireTracker()
-        val lease = synchronized(lock) {
-            val active = current
-            if (active == null || active.uid != uid || active.session != session ||
-                active.generation != generation
-            ) return result(DittoContractV1.LEASE_STALE)
-            if (active.phase != Phase.OWNED) {
-                if (active.phase == Phase.ACQUIRING) active.cancelled = true
+        val lease = current
+        if (lease == null || lease.uid != uid || lease.session != session || lease.generation != generation) {
+            return result(DittoContractV1.LEASE_STALE)
+        }
+        when (lease.beginRevocation()) {
+            null -> return result(DittoContractV1.LEASE_STALE)
+            false -> return result(DittoContractV1.LEASE_UNCERTAIN)
+            true -> Unit
+        }
+        try {
+            if (current !== lease) return result(DittoContractV1.LEASE_STALE)
+            if (lease.phase != Phase.OWNED) {
                 return result(DittoContractV1.LEASE_STOPPING)
             }
-            active.phase = Phase.STOPPING
-            active
+            lease.phase = Phase.STOPPING
+        } finally {
+            lock.unlock()
         }
         return result(if (stop(lease)) DittoContractV1.LEASE_STOPPED else DittoContractV1.LEASE_UNCERTAIN)
     }
 
     private fun onDeath(lease: Lease) {
-        val shouldStop = synchronized(lock) {
+        if (lease.beginRevocation() != true) return
+        val shouldStop = try {
             if (current !== lease) return
-            lease.cancelled = true
             if (lease.phase == Phase.OWNED) {
                 lease.phase = Phase.STOPPING
                 true
             } else {
                 false
             }
+        } finally {
+            lock.unlock()
         }
         if (shouldStop) stop(lease)
     }
 
     private fun stop(lease: Lease): Boolean {
+        if (uncertain) return false
         val stopped = try {
             runtime?.stopAndProveStopped() == true
         } catch (error: Exception) {
@@ -178,15 +326,16 @@ internal class TrackerDittoOwnership(
             false
         }
         if (!stopped) Log.w(TAG, "Tracker ownership cleanup not proven")
-        synchronized(lock) {
+        lock.withLock {
             if (!stopped) uncertain = true
-            if (current === lease) current = null
+            lease.detachIfCurrent()
         }
         unlink(lease)
-        return stopped
+        return stopped && !uncertain
     }
 
     private fun abandon(lease: Lease): Boolean {
+        if (uncertain) return false
         val cleaned = try {
             runtime?.abortAcquisition() == true
         } catch (error: Exception) {
@@ -194,12 +343,12 @@ internal class TrackerDittoOwnership(
             Log.w(TAG, "Tracker acquisition cleanup failed", error)
             false
         }
-        synchronized(lock) {
+        lock.withLock {
             if (!cleaned) uncertain = true
-            if (current === lease) current = null
+            lease.detachIfCurrent()
         }
         unlink(lease)
-        return cleaned
+        return cleaned && !uncertain
     }
 
     private fun unlink(lease: Lease) {
@@ -249,7 +398,7 @@ internal class TrackerDittoOwnership(
     private fun requireTracker(): Int {
         val uid = Binder.getCallingUid()
         if (!stillTrusted(uid)) {
-            val revokedLease = synchronized(lock) { current?.takeIf { it.uid == uid } }
+            val revokedLease = current?.takeIf { it.uid == uid }
             if (revokedLease != null) onDeath(revokedLease)
             throw SecurityException("Ditto host caller not authorized")
         }

@@ -260,4 +260,112 @@ class TrackerDittoOwnershipTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    fun `release fences admitted native work without waiting for it`() {
+        authorized()
+        val session = Session()
+        val lease = ownership.acquire(session, Host())
+        val snapshot = checkNotNull(ownership.captureLease(session, lease.generation))
+        val entered = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val native = pool.submit {
+                snapshot.withNativeAdmission {
+                    entered.countDown()
+                    check(proceed.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(DittoContractV1.LEASE_UNCERTAIN, ownership.release(session, lease.generation).status)
+            assertEquals(0, runtime.stops)
+            assertThrows(IllegalStateException::class.java) { snapshot.withNativeAdmission { } }
+            assertFalse(ownership.available())
+            proceed.countDown()
+            native.get(5, TimeUnit.SECONDS)
+            assertFalse(ownership.available())
+            assertEquals(DittoContractV1.LEASE_UNCERTAIN, ownership.acquire(Session(), Host()).status)
+        } finally {
+            proceed.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `revocation before native admission rejects stale work`() {
+        authorized()
+        val session = Session()
+        val lease = ownership.acquire(session, Host())
+        val snapshot = checkNotNull(ownership.captureLease(session, lease.generation))
+        assertEquals(DittoContractV1.LEASE_STOPPED, ownership.release(session, lease.generation).status)
+        var ran = false
+        assertThrows(IllegalStateException::class.java) {
+            snapshot.withNativeAdmission { ran = true }
+        }
+        assertFalse(ran)
+    }
+
+    @Test
+    fun `death fences admission without waiting for owner lock`() {
+        authorized()
+        val session = Session()
+        val lease = ownership.acquire(session, Host())
+        val snapshot = checkNotNull(ownership.captureLease(session, lease.generation))
+        val entered = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val holding = pool.submit {
+                ownership.serializeLeaseState {
+                    entered.countDown()
+                    check(proceed.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            pool.submit { session.die() }.get(1, TimeUnit.SECONDS)
+            assertThrows(IllegalStateException::class.java) { snapshot.withNativeAdmission { } }
+            assertEquals(0, runtime.stops)
+            proceed.countDown()
+            holding.get(5, TimeUnit.SECONDS)
+            assertFalse(ownership.available())
+            assertEquals(DittoContractV1.LEASE_UNCERTAIN, ownership.acquire(Session(), Host()).status)
+        } finally {
+            proceed.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `release during final grant check cannot grant revoked lease`() {
+        authorized()
+        val entered = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val guarded = object : TrackerOwnershipRuntime {
+            override fun canAcquireLease() = true
+            override fun canCompleteLease(): Boolean {
+                entered.countDown()
+                check(proceed.await(5, TimeUnit.SECONDS))
+                return true
+            }
+            override fun stopAndProveStopped() = true
+        }
+        val owner = TrackerDittoOwnership({ it == uid }, guarded)
+        val session = Session()
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val acquiring = pool.submit<Int> {
+                authorized()
+                owner.acquire(session, Host()).status
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(DittoContractV1.LEASE_UNCERTAIN, owner.release(session, 1).status)
+            proceed.countDown()
+            assertEquals(DittoContractV1.LEASE_UNCERTAIN, acquiring.get(5, TimeUnit.SECONDS))
+            assertFalse(owner.available())
+        } finally {
+            proceed.countDown()
+            pool.shutdownNow()
+        }
+    }
 }

@@ -113,6 +113,8 @@ internal class ReplayAdmission internal constructor(
 internal class PreparedPublication internal constructor(
     internal val generation: Long,
     internal val scope: String,
+    internal val owner: Any,
+    internal val kind: PrivateContentKind,
     private val payload: Map<String, Any?>,
 ) {
     private var released = false
@@ -150,6 +152,8 @@ internal class PrivateGroups private constructor(
     private var state: State
     private var failed = false
     private val replayOwner = Any()
+    private val publicationOwner = Any()
+    private var publicationInProgress = false
     private val replaySeen = mutableMapOf<String, MutableMap<String, Boolean>>()
 
     init {
@@ -379,10 +383,26 @@ internal class PrivateGroups private constructor(
     @Synchronized
     fun release(prepared: PreparedPublication): Map<String, Any?> {
         checkHealthy()
-        if (!prepared.claim() || prepared.scope != state.selected || prepared.generation != state.generation) {
+        if (prepared.owner !== publicationOwner || !prepared.claim() ||
+            prepared.scope != state.selected || prepared.generation != state.generation
+        ) {
             throw StalePublication()
         }
         return prepared.document()
+    }
+
+    /** Writer must synchronously accept the immutable document without waiting on this lock. */
+    @Synchronized
+    fun writePreparedTrack(prepared: PreparedPublication, write: (Map<String, Any?>) -> Unit) {
+        check(!publicationInProgress) { "Track publication already in progress" }
+        require(prepared.kind == PrivateContentKind.LOCATION) { "Expected track publication" }
+        val document = release(prepared)
+        publicationInProgress = true
+        try {
+            write(document)
+        } finally {
+            publicationInProgress = false
+        }
     }
 
     @Synchronized
@@ -409,7 +429,7 @@ internal class PrivateGroups private constructor(
                 plaintext.fill(0)
             }
         }
-        return PreparedPublication(state.generation, state.selected, payload)
+        return PreparedPublication(state.generation, state.selected, publicationOwner, kind, payload)
     }
 
     private fun checkCanAdvanceGeneration() {
@@ -421,6 +441,9 @@ internal class PrivateGroups private constructor(
             ?: throw IllegalStateException("Private group not selected")
 
     private fun update(next: State) {
+        check(!publicationInProgress || next.selected == state.selected && next.generation == state.generation) {
+            "Group selection cannot change during track publication"
+        }
         state = persist(next)
     }
 
@@ -564,7 +587,7 @@ internal class PrivateGroups private constructor(
         fun forApp(context: Context): PrivateGroups =
             applicationInstance ?: open(context.applicationContext).also { applicationInstance = it }
 
-        fun open(context: Context): PrivateGroups {
+        private fun open(context: Context): PrivateGroups {
             val storage = AtomicGroupBlobStore(File(context.noBackupFilesDir, "ditto-private-groups.bin"))
             val encrypted = storage.read()
             val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

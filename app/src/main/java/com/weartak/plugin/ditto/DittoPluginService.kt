@@ -21,7 +21,11 @@ class DittoPluginService : Service() {
             Log.w("DittoPlugin", "Binding rejected: ${transition.reason}")
             return null
         }
-        return DittoPluginBinder(this, lifecycle).also { binder = it }
+        val registry = DittoOwnershipRegistry.get(applicationContext)
+        return DittoPluginBinder(
+            this, lifecycle, communityControl = registry.replaceCommunityControl(applicationContext),
+            pliProfile = registry.pliProfile,
+        ).also { binder = it }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {

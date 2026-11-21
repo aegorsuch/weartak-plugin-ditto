@@ -12,7 +12,7 @@ import com.weartak.plugin.sdk.dittoruntime.DittoRuntimeContract
 class DittoRuntimeServiceV1 : Service() {
     private val binder by lazy {
         val registry = DittoOwnershipRegistry.get(applicationContext)
-        DittoRuntimeBinder(registry.ownership, registry.runtime)
+        DittoRuntimeBinder(registry.ownership, registry.runtime, registry.pliProfile::matches)
     }
 
     override fun onBind(intent: Intent?): IBinder? {
