@@ -34,6 +34,15 @@ stages:
     name: ${TAK_REGISTRY_HOST}/devsecops/gradle-build-launcher:17-${GRADLE_BUILD_LAUNCHER_TAG}
     entrypoint: [""]
 
+temporary_sdk_access_probe:
+  extends: .gradle_image
+  stage: test
+  interruptible: true
+  script:
+    - sh ci/probe_sdk_access.sh
+  rules:
+    - if: '$CI_SERVER_HOST == "git.tak.gov" && $CI_PROJECT_ID == "6786" && $CI_COMMIT_BRANCH == "aegorsuch-weartak-313-ditto-ownership-bridge" && $CI_PIPELINE_SOURCE == "push" && $CI_DEBUG_TRACE != "true"'
+
 plugin_tests:
   extends: [.gradle_image, .artifactory_credentials]
   stage: test
