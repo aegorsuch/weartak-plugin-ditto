@@ -41,6 +41,24 @@ javac -d .gradle\version-tests buildSrc\src\main\java\com\weartak\version\WearVe
 if ($LASTEXITCODE -eq 0) { java -cp .gradle\version-tests WearVersionTest }
 ```
 
+## Pinned plugin SDK
+
+`prepare_pinned_plugin_sdk.sh` fetches core commit
+`7622ebeca550ee8986dfbea0d56ade03da039fb8` and builds its pinned combined
+SDK and host-services SDK. It verifies platform SDK hashes and host contract
+classes before publishing either AAR. The core builder restricts the job token
+to the SDK fetch and clears it before SDK checkout and Gradle; this wrapper also
+keeps it out of core checkout and host Gradle. Failed preparation removes
+both outputs and temporary inputs.
+
+Run the isolated transition checks with verified Linux SDK and host AARs:
+
+```sh
+sh ci/test_sdk_transition_fake.sh /absolute/path/to/linux-sdk.aar /absolute/path/to/host-sdk.aar
+```
+
+These checks use synthetic credentials and do not establish live CI access.
+
 ## Release readiness
 
 This consumer is not production-ready merely because canonical version resolution

@@ -74,8 +74,8 @@ sdkFile.inputStream().use { input ->
 }
 val sdkHash = sdkDigest.digest().joinToString("") { "%02x".format(it) }
 val approvedSdkHashes = setOf(
-    "6ec84b18e1c8ac6b4be727083c4ea7a572150b521384270212434c239e5a1e0b",
-    "8f911b81ac85e691ad182097fe0ef0f00ffa0d2da3442d3d2f03c5ec2529184f",
+    "62773d58329e5e86fbf74354aa90244bf0718e9901ff40cc2e6be62a5dbaecf7",
+    "c593f20d0a8a4959f56dd4b37ccf207757e2bd75c31f6754ff4a2d1de1760051",
 )
 if (sdkHash !in approvedSdkHashes) {
     throw GradleException("WearTAK SDK AAR does not match the pinned combined SDK hash.")
@@ -90,7 +90,7 @@ if (!File(hostServicesSdkPath).isAbsolute || !hostServicesSdkFile.isFile) {
 val approvedHostServicesSdkEntryHashes = mapOf(
     "AndroidManifest.xml" to "2a76559914cc535daaa2f9f486351ff47f1436f5d2f11c86fc9c2985957d8caf",
     "R.txt" to "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "classes.jar" to "7aa37dfec4731f343e3d727385608b1645f8ff15541af3eef69cc8bf2a2ba1a3",
+    "classes.jar" to "b25660ef03cd2b4cfb5e1d530d8ca9f84e64c528e106cfd30da9a4280b718029",
     "proguard.txt" to "0834f3b925448c7fca332d58dd50cbf73e30ba0199bfce3dd39a638a88f6b05d",
     "META-INF/com/android/build/gradle/aar-metadata.properties" to
         "9cc8517bbdf06d879f57a2cfd6f8c6914e48800d443421cd850971945f98e7b2",

@@ -40,10 +40,23 @@ Tracker host authentication has a local prerequisite check for Android 12 (API 3
 and later: the Binder caller's UID must belong exclusively to
 `com.tak.weartak_tracker` and match its current release signing certificate. The
 SDK-backed discovery adapter reports v1 as unavailable with no ownership
-interface. The explicit Tracker service is declared disabled and non-exported;
+interface. The ownership bridge contains lease, caller, death, quiescence and cleanup
+fencing, but has no production runtime adapter and cannot grant a lease. Proven
+shutdown, shared ownership with the Wear OS runtime, provisioning, and a complete
+host-neutral runtime endpoint remain necessary before activation. The explicit
+Tracker service is declared disabled and non-exported;
 platform validation of its separate signature-level permission is required
 before exposing it. Android 11
 (API 30) keeps Tracker's bundled Ditto. The existing Wear OS endpoint is unchanged.
+Ownership state survives service recreation within the plugin process, but not
+process death. Hosts must retain the fence after process death or uncertain teardown;
+durable recovery must be established before enabling the endpoint.
+
+A future runtime endpoint must report `OK` plus `STOPPED` only after all native
+transport workers have terminated and `Ditto.close()` has succeeded. If teardown
+cannot be proven, it must report an error or uncertainty, and the host must keep
+the ownership fence rather than restart its bundled engine. A lease release alone
+is not proof of native teardown.
 
 ## Point of Contacts
 

@@ -109,4 +109,32 @@ class CommunityHostTrustTest {
         assertThrows(SecurityException::class.java) { discovery.getStatus() }
         assertThrows(SecurityException::class.java) { discovery.getOwnership() }
     }
+
+    @Test
+    @Config(sdk = [31])
+    fun `ownership rechecks Tracker signer for each caller`() {
+        installHost(DittoContractV1.TRACKER_PACKAGE, signature)
+        val ownership = TrackerDittoOwnership(TrackerHostTrust(context, digest)::matches, null)
+        ShadowBinder.setCallingUid(uid)
+        assertEquals(DittoContractV1.LEASE_UNAVAILABLE, ownership.acquire(android.os.Binder(), null).status)
+        installHost(DittoContractV1.TRACKER_PACKAGE, Signature("040506"))
+        assertThrows(SecurityException::class.java) { ownership.acquire(android.os.Binder(), null) }
+        assertThrows(SecurityException::class.java) { ownership.release(android.os.Binder(), 1) }
+    }
+
+    @Test
+    @Config(sdk = [31])
+    fun `legacy ownership interface remains Tracker only with shared owner`() {
+        installHost(DittoContractV1.TRACKER_PACKAGE, signature)
+        val tracker = TrackerHostTrust(context, digest)
+        val owner = TrackerDittoOwnership({ it == uid || it == uid + 1 }, object : TrackerOwnershipRuntime {
+            override fun canAcquireLease() = true
+            override fun stopAndProveStopped() = true
+        })
+        ShadowBinder.setCallingUid(uid)
+        val legacy = checkNotNull(TrackerDittoDiscovery(tracker, owner).getOwnership())
+        ShadowBinder.setCallingUid(uid + 1)
+        assertThrows(SecurityException::class.java) { legacy.acquire(android.os.Binder(), null) }
+        assertThrows(SecurityException::class.java) { legacy.release(android.os.Binder(), 1) }
+    }
 }
