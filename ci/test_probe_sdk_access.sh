@@ -11,32 +11,41 @@ cat > "$WORK/bin/git" <<'EOF'
 [ -z "${CI_JOB_TOKEN:-}" ] || exit 1
 [ -z "${GIT_TRACE:-}" ] || exit 1
 [ -z "${HTTPS_PROXY:-}" ] || exit 1
+[ -z "${GIT_CONFIG_COUNT:-}" ] || exit 1
 fixture=$(dirname "$0")
+key=http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader
+invalid_header="Authorization: Basic $(printf 'gitlab-ci-token:invalid-probe-token-not-a-credential' | base64 | tr -d '\r\n')"
+valid_header="Authorization: Basic $(printf 'gitlab-ci-token:synthetic-secret' | base64 | tr -d '\r\n')"
+invalid_params="'$key=$invalid_header'"
+valid_params="'$key=$valid_header'"
 case " $* " in
     *' --version '*)
         echo 'git version 2.45.0'
         ;;
     *' init '*)
-        [ -z "${GIT_CONFIG_VALUE_0:-}" ] || exit 1
+        [ -z "${GIT_CONFIG_PARAMETERS:-}" ] || exit 1
         ;;
     *' config --get-urlmatch '*)
-        [ "${GIT_CONFIG_KEY_0:-}" = 'http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader' ] || exit 1
+        case " $* " in *' -C '*'/sdk.git '*) ;; *) exit 1 ;; esac
         if [ -f "$fixture/bad_header" ]; then echo wrong; exit 0; fi
-        printf '%s\n' "$GIT_CONFIG_VALUE_0"
+        case "${GIT_CONFIG_PARAMETERS:-}" in
+            "$invalid_params") printf '%s\n' "$invalid_header" ;;
+            "$valid_params") printf '%s\n' "$valid_header" ;;
+            *) exit 1 ;;
+        esac
         ;;
     *' ls-remote '*)
-        if [ -z "${GIT_CONFIG_VALUE_0:-}" ]; then
+        case " $* " in *' -C '*'/sdk.git '*) ;; *) exit 1 ;; esac
+        if [ -z "${GIT_CONFIG_PARAMETERS:-}" ]; then
             [ -f "$fixture/allow_anon" ] || exit 1
         else
-            [ "${GIT_CONFIG_KEY_0:-}" = 'http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader' ] || exit 1
-            invalid="Authorization: Basic $(printf 'gitlab-ci-token:invalid-probe-token-not-a-credential' | base64 | tr -d '\r\n')"
-            if [ "${GIT_CONFIG_VALUE_0:-}" = "$invalid" ]; then
+            if [ "$GIT_CONFIG_PARAMETERS" = "$invalid_params" ]; then
                 if [ ! -f "$fixture/allow_invalid" ]; then
                     if [ -f "$fixture/invalid_network" ]; then echo 'could not resolve host' >&2; else echo 'Authentication failed' >&2; fi
                     exit 1
                 fi
             else
-                [ "${GIT_CONFIG_VALUE_0:-}" = "Authorization: Basic $(printf 'gitlab-ci-token:synthetic-secret' | base64 | tr -d '\r\n')" ] || exit 1
+                [ "$GIT_CONFIG_PARAMETERS" = "$valid_params" ] || exit 1
                 if [ -f "$fixture/fail_access" ]; then echo synthetic-secret >&2; exit 1; fi
             fi
         fi
@@ -50,7 +59,8 @@ case " $* " in
         printf '35b294158c60ab455eb27ad7e69407efc6a6affc\t%s\n' "$ref"
         ;;
     *' fetch '*)
-        if [ -z "${GIT_CONFIG_VALUE_0:-}" ]; then
+        case " $* " in *' -C '*'/sdk.git '*) ;; *) exit 1 ;; esac
+        if [ -z "${GIT_CONFIG_PARAMETERS:-}" ]; then
             [ -f "$fixture/allow_anon" ] && exit 0
             exit 1
         fi
@@ -58,7 +68,7 @@ case " $* " in
         if [ -f "$fixture/fail_fetch" ]; then echo synthetic-secret >&2; exit 1; fi
         ;;
     *' rev-parse '*)
-        [ -z "${GIT_CONFIG_VALUE_0:-}" ] || exit 1
+        [ -z "${GIT_CONFIG_PARAMETERS:-}" ] || exit 1
         if [ -f "$fixture/bad_commit" ]; then echo bad; exit; fi
         case " $* " in
             *' FETCH_HEAD^{tree} '*) echo 6b6f54f99266a1a172e3e0b04a8f74402cbf54a9 ;;
@@ -119,4 +129,22 @@ if PATH="$WORK/bin:$PATH" CI=true CI_SERVER_HOST=wrong.example CI_PROJECT_ID=678
 fi
 grep -q 'Probe requires a Ditto project CI job token' "$WORK/output"
 if grep -q 'synthetic-secret' "$WORK/output"; then exit 1; fi
+
+real_git=$(command -v git)
+env -i PATH=/usr/bin:/bin HOME="$WORK" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null "$real_git" init --bare --quiet --template= "$WORK/real.git"
+params="'http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader=Authorization: Basic c3ludGhldGlj'"
+actual=$(env -i PATH=/usr/bin:/bin HOME="$WORK" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="$params" \
+    "$real_git" -C "$WORK/real.git" -c core.hooksPath=/dev/null \
+    -c credential.helper= -c http.followRedirects=false config --get-urlmatch http.extraHeader \
+    https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/info/refs)
+[ "$actual" = 'Authorization: Basic c3ludGhldGlj' ]
+if env -i PATH=/usr/bin:/bin HOME="$WORK" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="$params" \
+    "$real_git" -C "$WORK/real.git" config --get-urlmatch http.extraHeader \
+    https://git.tak.gov/weartak-plugins/other.git/info/refs >"$WORK/output" 2>&1; then
+    exit 1
+fi
+[ ! -s "$WORK/output" ]
 echo 'Probe offline tests passed.'

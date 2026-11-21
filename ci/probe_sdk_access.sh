@@ -76,22 +76,24 @@ fetch_with_token() {
             IFS= read -r token || exit 1
             encoded=$(printf "gitlab-ci-token:%s" "$token" | base64 | tr -d "\r\n")
             case "$encoded" in ""|*[!A-Za-z0-9+/=]*) exit 1 ;; esac
-            GIT_CONFIG_COUNT=1
-            GIT_CONFIG_KEY_0=http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader
-            GIT_CONFIG_VALUE_0="Authorization: Basic $encoded"
-            export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+            expected="Authorization: Basic $encoded"
+            GIT_CONFIG_PARAMETERS="'\''http.https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/.extraHeader=Authorization: Basic $encoded'\''"
+            export GIT_CONFIG_PARAMETERS
             unset token encoded
-            actual=$("$1" config --get-urlmatch http.extraHeader \
+            git=$1
+            repo=$2
+            shift 2
+            actual=$("$git" -C "$repo" config --get-urlmatch http.extraHeader \
                 https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git/info/refs) || exit 78
-            [ "$actual" = "$GIT_CONFIG_VALUE_0" ] || exit 78
-            unset actual
-            exec "$@"
-        ' sh "$GIT_BIN" -c core.hooksPath=/dev/null -c credential.helper= \
+            [ "$actual" = "$expected" ] || exit 78
+            unset actual expected
+            exec "$git" -C "$repo" "$@"
+        ' sh "$GIT_BIN" "$REPO" -c core.hooksPath=/dev/null -c credential.helper= \
         -c http.followRedirects=false "$@"
 }
 
 anon_access=0
-if refs=$(clean_git ls-remote --exit-code "$SDK_URL" HEAD 2>&1); then
+if refs=$(clean_git -C "$REPO" ls-remote --exit-code "$SDK_URL" HEAD 2>&1); then
     if valid_ref "$refs" HEAD ''; then
         echo 'Clean unauthenticated SDK HEAD ref verified.'
         anon_access=1
@@ -102,7 +104,7 @@ else
     echo 'Clean unauthenticated SDK HEAD access failed.'
     classify_failure "$refs"
 fi
-if branch=$(clean_git ls-remote --exit-code "$SDK_URL" "$SDK_REF" 2>&1); then
+if branch=$(clean_git -C "$REPO" ls-remote --exit-code "$SDK_URL" "$SDK_REF" 2>&1); then
     if valid_ref "$branch" "$SDK_REF" "$SDK_COMMIT"; then
         echo 'Clean unauthenticated pinned SDK branch ref verified.'
         anon_access=1
@@ -177,7 +179,7 @@ else
     echo 'SDK job-token branch ref unavailable.'
     classify_failure "$branch"
 fi
-if error=$(fetch_with_token "$token" -C "$REPO" fetch --quiet --depth=1 --no-tags "$SDK_URL" "$SDK_COMMIT" 2>&1); then
+if error=$(fetch_with_token "$token" fetch --quiet --depth=1 --no-tags "$SDK_URL" "$SDK_COMMIT" 2>&1); then
     :
 else
     echo 'SDK repository reachable, but pinned commit fetch failed.' >&2
