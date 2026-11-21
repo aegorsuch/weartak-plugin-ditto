@@ -12,6 +12,18 @@ SDK_AAR="$PROJECT_ROOT/.gradle/verified-weartak-plugin-sdk-release.aar"
 rm -f "$SDK_AAR"
 HOST_SDK_AAR="$PROJECT_ROOT/.gradle/verified-weartak-plugin-host-services-sdk-release.aar"
 rm -f "$HOST_SDK_AAR"
+diagnostic=false
+if [ "${WEARTAK_SDK_HASH_DIAGNOSTIC:-}" = true ] &&
+    [ "${CI:-}" = true ] && [ "${CI_SERVER_HOST:-}" = git.tak.gov ] &&
+    [ "${CI_PROJECT_ID:-}" = 6786 ] &&
+    [ "${CI_COMMIT_BRANCH:-}" = aegorsuch-weartak-313-ditto-ownership-bridge ] &&
+    [ "${CI_JOB_NAME:-}" = temporary_sdk_hash_diagnostic ] &&
+    [ "${CI_DEBUG_TRACE:-false}" = false ]; then
+    diagnostic=true
+    DIAGNOSTIC_DIR="$PROJECT_ROOT/.gradle/sdk-hash-diagnostic"
+    mkdir -p "$DIAGNOSTIC_DIR"
+    rm -f "$DIAGNOSTIC_DIR/unverified-sdk.aar" "$DIAGNOSTIC_DIR/build-metadata.txt"
+fi
 if [ -z "${CI_JOB_TOKEN:-}" ]; then
     echo "GitLab CI_JOB_TOKEN is required for the pinned SDK" >&2
     exit 1
@@ -79,10 +91,35 @@ done
 git -C "$CORE_ROOT" -c core.hooksPath=/dev/null -c core.autocrlf=false \
     checkout "$CORE_BUILDER_COMMIT" -- $INPUTS $HOST_INPUTS
 
+capture_failed_sdk() {
+    [ "$diagnostic" = true ] || return 0
+    candidate="$CORE_ROOT/.gradle/sdk/35b294158c60-a818af15b332/build/outputs/aar/weartak-plugin-sdk-release.aar"
+    [ -f "$candidate" ] || return 0
+    cp "$candidate" "$DIAGNOSTIC_DIR/unverified-sdk.aar"
+    {
+        printf '%s\n' 'Unverified SDK candidate; checksum failure remains enforced.'
+        printf '%s\n' "Core source commit: $CORE_BUILDER_COMMIT"
+        printf '%s\n' 'SDK source commit: 35b294158c60ab455eb27ad7e69407efc6a6affc'
+        printf '%s\n' 'SDK overlay SHA-256: a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6'
+        printf 'SDK AAR SHA-256: '
+        sha256sum "$DIAGNOSTIC_DIR/unverified-sdk.aar" | awk '{print $1}'
+        printf 'Platform: '
+        uname -srm
+        java_version=$(java -version 2>&1) || java_version=
+        java_version=$(printf '%s\n' "$java_version" | sed -n 's/^\(openjdk\|java\) version "\([0-9][0-9._+]*\)".*/\2/p' | head -n 1)
+        printf 'Java version: %s\n' "${java_version:-unavailable}"
+    } > "$DIAGNOSTIC_DIR/build-metadata.txt"
+}
+
 case "$(uname -s)" in
     Linux*)
         SDK_PLATFORM="linux"
-        (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" sh ci/build_plugin_sdk.sh) >&2
+        if (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" sh ci/build_plugin_sdk.sh) >&2; then
+            :
+        else
+            capture_failed_sdk
+            exit 1
+        fi
         ;;
     MINGW*|MSYS*|CYGWIN*)
         SDK_PLATFORM="windows"

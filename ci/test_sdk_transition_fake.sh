@@ -48,6 +48,7 @@ unset CI_JOB_TOKEN
 dir=.gradle/sdk/35b294158c60-a818af15b332/build/outputs/aar
 mkdir -p "$dir"
 cp "$FIXTURE_SDK" "$dir/weartak-plugin-sdk-release.aar"
+[ ! -f "$TEST_WORK/fail-after-sdk" ] || exit 1
 EOF
 cat > "$WORK/bin/uname" <<'EOF'
 #!/bin/sh
@@ -125,4 +126,27 @@ fi
 grep -q 'GitLab CI_JOB_TOKEN is required' "$WORK/errors"
 [ ! -e "$WORK/project/.gradle/verified-weartak-plugin-sdk-release.aar" ]
 [ ! -e "$WORK/project/.gradle/verified-weartak-plugin-host-services-sdk-release.aar" ]
+
+rm "$WORK/fail-fetch"
+touch "$WORK/fail-after-sdk"
+if CI_SERVER_HOST=git.tak.gov CI_PROJECT_ID=6786 CI_COMMIT_BRANCH=aegorsuch-weartak-313-ditto-ownership-bridge \
+    CI_JOB_NAME=temporary_sdk_hash_diagnostic WEARTAK_SDK_HASH_DIAGNOSTIC=true \
+    run_preparation >"$WORK/output" 2>"$WORK/errors"; then exit 1; fi
+diagnostic="$WORK/project/.gradle/sdk-hash-diagnostic"
+cmp "$SDK" "$diagnostic/unverified-sdk.aar"
+grep -q 'checksum failure remains enforced' "$diagnostic/build-metadata.txt"
+if grep -q synthetic-token "$WORK/output" "$WORK/errors" "$diagnostic/build-metadata.txt"; then exit 1; fi
+[ ! -e "$WORK/project/.gradle/verified-weartak-plugin-sdk-release.aar" ]
+[ ! -e "$WORK/project/.gradle/verified-weartak-plugin-host-services-sdk-release.aar" ]
+rm "$diagnostic/unverified-sdk.aar" "$diagnostic/build-metadata.txt"
+if CI_SERVER_HOST=git.tak.gov CI_PROJECT_ID=6786 CI_COMMIT_BRANCH=aegorsuch-weartak-313-ditto-ownership-bridge \
+    CI_JOB_NAME=plugin_tests WEARTAK_SDK_HASH_DIAGNOSTIC=true \
+    run_preparation >"$WORK/output" 2>"$WORK/errors"; then exit 1; fi
+[ ! -e "$diagnostic/unverified-sdk.aar" ]
+[ ! -e "$diagnostic/build-metadata.txt" ]
+if CI_SERVER_HOST=git.tak.gov CI_PROJECT_ID=6786 CI_COMMIT_BRANCH=aegorsuch-weartak-313-ditto-ownership-bridge \
+    CI_JOB_NAME=temporary_sdk_hash_diagnostic CI_DEBUG_TRACE=true WEARTAK_SDK_HASH_DIAGNOSTIC=true \
+    run_preparation >"$WORK/output" 2>"$WORK/errors"; then exit 1; fi
+[ ! -e "$diagnostic/unverified-sdk.aar" ]
+[ ! -e "$diagnostic/build-metadata.txt" ]
 echo 'SDK transition offline tests passed.'

@@ -43,6 +43,28 @@ temporary_sdk_access_probe:
   rules:
     - if: '$CI_SERVER_HOST == "git.tak.gov" && $CI_PROJECT_ID == "6786" && $CI_COMMIT_BRANCH == "aegorsuch-weartak-313-ditto-ownership-bridge" && $CI_PIPELINE_SOURCE == "push" && $CI_DEBUG_TRACE != "true"'
 
+temporary_sdk_hash_diagnostic:
+  extends: [.gradle_image, .artifactory_credentials]
+  stage: test
+  interruptible: true
+  script:
+    - |
+      set -eu
+      unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD
+      GRADLE_ROOT="$( ( unset CI_JOB_TOKEN; sh ci/prepare_gradle.sh ) )"
+      trap 'rm -f "$CI_PROJECT_DIR/.gradle/verified-weartak-plugin-sdk-release.aar" "$CI_PROJECT_DIR/.gradle/verified-weartak-plugin-host-services-sdk-release.aar"; rm -rf "$GRADLE_ROOT"' EXIT
+      export GRADLE_USER_HOME="$GRADLE_ROOT/gradle-home"
+      WEARTAK_SDK_HASH_DIAGNOSTIC=true sh ci/prepare_pinned_plugin_sdk.sh
+  artifacts:
+    when: on_failure
+    expire_in: 1 hour
+    access: developer
+    paths:
+      - .gradle/sdk-hash-diagnostic/unverified-sdk.aar
+      - .gradle/sdk-hash-diagnostic/build-metadata.txt
+  rules:
+    - if: '$CI_SERVER_HOST == "git.tak.gov" && $CI_PROJECT_ID == "6786" && $CI_COMMIT_BRANCH == "aegorsuch-weartak-313-ditto-ownership-bridge" && $CI_PIPELINE_SOURCE == "push" && ($CI_DEBUG_TRACE == null || $CI_DEBUG_TRACE == "false")'
+
 plugin_tests:
   extends: [.gradle_image, .artifactory_credentials]
   stage: test
