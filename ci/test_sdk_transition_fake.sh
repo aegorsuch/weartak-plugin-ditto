@@ -9,37 +9,25 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/project/ci"
 cp "$ROOT/ci/plugin-sdk.json" "$WORK/project/ci/plugin-sdk.json"
-if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-    PYTHON="python3"
-elif command -v py >/dev/null 2>&1 && py -3 --version >/dev/null 2>&1; then
-    PYTHON="py -3"
-elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
-    PYTHON="python"
-else
-    echo "Python 3 is required" >&2
-    exit 1
-fi
-$PYTHON -c '
-import json, sys
-assert sys.version_info >= (3, 8), "Python 3.8 or later is required"
-with open(sys.argv[1], encoding="utf-8") as f:
-    pin = json.load(f)
-assert pin == {
-    "repository": "https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git",
-    "commit": "6f295be6ba52fd4e4d67d1cc3813ca22608f087c",
-    "tree": "0a88e7016ba1bce9b2c35c4d6e446cbc615fa630",
-    "overlay": {
-        "archive": "ci/plugin-sdk-transport/transport-v1-overlay.zip",
-        "archive_sha256": "a51f54fbfc1c95a9583ac97daeec2f957fb42de87d27a9bbd823597184033ffd",
-        "inventory": "ci/plugin-sdk-transport/overlay-source.sha256",
-        "source_sha256": "a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6",
-    },
-    "release_sha256": {
-        "windows": "1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80",
-        "linux": "a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16",
-    },
+cat > "$WORK/expected-plugin-sdk.json" <<'EOF'
+{
+  "repository": "https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git",
+  "commit": "6f295be6ba52fd4e4d67d1cc3813ca22608f087c",
+  "tree": "0a88e7016ba1bce9b2c35c4d6e446cbc615fa630",
+  "overlay": {
+    "archive": "ci/plugin-sdk-transport/transport-v1-overlay.zip",
+    "archive_sha256": "a51f54fbfc1c95a9583ac97daeec2f957fb42de87d27a9bbd823597184033ffd",
+    "inventory": "ci/plugin-sdk-transport/overlay-source.sha256",
+    "source_sha256": "a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6"
+  },
+  "release_sha256": {
+    "windows": "1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80",
+    "linux": "a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16"
+  }
 }
-' "$WORK/project/ci/plugin-sdk.json"
+EOF
+tr -d '\r' < "$WORK/project/ci/plugin-sdk.json" > "$WORK/plugin-sdk.normalized.json"
+cmp "$WORK/plugin-sdk.normalized.json" "$WORK/expected-plugin-sdk.json"
 export FIXTURE_SDK="$SDK" TEST_WORK="$WORK"
 FIXTURE_SHA=$(sha256sum "$SDK" | awk '{print $1}')
 case "$FIXTURE_SHA" in
