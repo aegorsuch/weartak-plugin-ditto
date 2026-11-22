@@ -525,22 +525,37 @@ class DittoPluginEngineTest {
     fun `invalid host egress record is isolated while runtime failures stay fatal`() {
         val handled = mutableListOf<Any?>()
         val documents = listOf(mapOf("_id" to "bad"), mapOf("_id" to "good"))
-        val rejected = DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }) {
+        val rejected = DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }, decode = {
             require(it["_id"] != "bad") { "Missing Ditto chat field" }
-            handled += it["_id"]
-        }
+            it["_id"]
+        }) { handled += it }
         org.junit.Assert.assertEquals(1, rejected)
         org.junit.Assert.assertEquals(listOf<Any?>("good"), handled)
 
+        val skipped = mutableListOf<Any?>()
+        org.junit.Assert.assertEquals(0, DittoPluginEngine.forEachIsolatedRecord(
+            "chat", documents, { true }, decode = { null }) { skipped += it })
+        org.junit.Assert.assertTrue(skipped.isEmpty())
+
         org.junit.Assert.assertThrows(IllegalStateException::class.java) {
-            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }) { error("Point host unavailable") }
+            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }, decode = { it }) {
+                error("Point host unavailable")
+            }
         }
+        val delivered = mutableListOf<Any?>()
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }, decode = { it["_id"] }) {
+                delivered += it
+                throw IllegalArgumentException("host/transport rejected delivery")
+            }
+        }
+        org.junit.Assert.assertEquals(listOf<Any?>("bad"), delivered)
         var valid = true
         org.junit.Assert.assertThrows(IllegalStateException::class.java) {
-            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { valid }) {
+            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { valid }, decode = {
                 valid = false
                 throw IllegalArgumentException("revoked mid-record")
-            }
+            }) { }
         }
     }
 

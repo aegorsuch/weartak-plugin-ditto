@@ -192,19 +192,20 @@ internal class DittoPluginEngine(
     ) {
         check(hostSubscriptions == null && valid()) { "Ditto host egress unavailable" }
         val active = subscriptions({ collection, documents, sessionValid ->
-            forEachIsolatedRecord(collection, documents, sessionValid) { document ->
+            forEachIsolatedRecord<EgressRecord>(collection, documents, sessionValid, decode = { document ->
                 if (collection == "mapitem" && pointMetadata(document)) {
-                    sendPoint(pointHost, sessionId, ownerUid, document, sessionValid)
+                    preparePoint(ownerUid, document)
                 } else if (!hiddenRecord(document)) {
                     val decoded = if (collection == "chat") DittoChatDocument.decode(document)
                         else DittoCotDocument.decode(document)
-                    transport.sendCot(
-                        decoded.xml,
-                        decoded.author,
-                        document["e"] as? String ?: decoded.author,
-                        decoded.uid,
-                        decoded.time,
-                        sessionValid,
+                    EgressRecord.Cot(decoded, document["e"] as? String ?: decoded.author)
+                } else null
+            }) { record ->
+                when (record) {
+                    is EgressRecord.Point -> sendPoint(pointHost, sessionId, record, sessionValid)
+                    is EgressRecord.Cot -> transport.sendCot(
+                        record.document.xml, record.document.author, record.callsign,
+                        record.document.uid, record.document.time, sessionValid,
                     )
                 }
             }
@@ -224,17 +225,18 @@ internal class DittoPluginEngine(
         return active.awaitClosed(timeoutMillis)
     }
 
-    private fun sendPoint(
-        host: IPointHostV1,
-        sessionId: String,
-        ownerUid: String,
-        raw: Map<String, Any?>,
-        valid: () -> Boolean,
-    ) {
+    internal sealed class EgressRecord {
+        class Cot(val document: DittoCotDocument, val callsign: String) : EgressRecord()
+        class Point(val uid: String, val revision: String, val operation: PointOperationV1, val payload: ByteArray?) : EgressRecord()
+    }
+
+    /** Peer-input decoding/validation only; [IllegalArgumentException] here means an invalid record. */
+    private fun preparePoint(ownerUid: String, raw: Map<String, Any?>): EgressRecord.Point? {
         val point = DittoPointIngress.decodePoint(raw)
-        if (point.document.author == ownerUid) return
+        if (point.document.author == ownerUid) return null
         val revision = point.document.fingerprint + ":" + point.deletedAt
-        if (sentPointRevisions[point.document.uid] == revision) return
+        if (sentPointRevisions[point.document.uid] == revision) return null
+        val payload = if (point.deleted) null else point.document.xml.toByteArray(Charsets.UTF_8)
         val operation = PointOperationV1(
             PointContractV1.PLUGIN_TO_HOST,
             if (point.deleted) PointContractV1.DELETE else PointContractV1.UPSERT,
@@ -247,13 +249,22 @@ internal class DittoPluginEngine(
             point.deletedAt ?: 0L,
             raw["c"] as? String ?: raw["e"] as? String,
             if (point.deleted) PointContractV1.PAYLOAD_NONE else PointContractV1.PAYLOAD_COT_UTF8,
-            if (point.deleted) 0 else point.document.xml.toByteArray(Charsets.UTF_8).size,
+            payload?.size ?: 0,
         )
-        val hasPayload = !point.deleted
-        require(PointContractV1.isValidOperation(operation, hasPayload)) { "Invalid outbound point" }
+        require(PointContractV1.isValidOperation(operation, payload != null)) { "Invalid outbound point" }
+        return EgressRecord.Point(point.document.uid, revision, operation, payload)
+    }
+
+    private fun sendPoint(
+        host: IPointHostV1,
+        sessionId: String,
+        record: EgressRecord.Point,
+        valid: () -> Boolean,
+    ) {
+        val operation = record.operation
         check(valid()) { "Ditto host egress unavailable" }
-        val result = if (hasPayload) {
-            withReadOnlyPayload(checkNotNull(pointDirectory), point.document.xml.toByteArray(Charsets.UTF_8)) { fd ->
+        val result = if (record.payload != null) {
+            withReadOnlyPayload(checkNotNull(pointDirectory), record.payload) { fd ->
                 host.apply(sessionId, operation, fd)
             }
         } else {
@@ -263,7 +274,7 @@ internal class DittoPluginEngine(
             result.code in setOf(PointContractV1.LOCAL_PROCESSED, PointContractV1.LOCAL_POINT_PROTECTED)) {
             "Point host application unavailable"
         }
-        sentPointRevisions[point.document.uid] = revision
+        sentPointRevisions[record.uid] = record.revision
     }
 
     private fun pointMetadata(document: Map<String, Any?>): Boolean =
@@ -323,25 +334,30 @@ internal class DittoPluginEngine(
 
         /**
          * Rejects an invalid peer record without stopping the remaining records or collections.
-         * Session/runtime failures ([IllegalStateException] etc.) still propagate and fence the session.
+         * Only [decode] (peer input decoding/validation) is isolated; any failure from [deliver]
+         * (host IPC, transport, lifecycle) propagates and fences the session.
          */
-        internal fun forEachIsolatedRecord(
+        internal fun <T : Any> forEachIsolatedRecord(
             collection: String,
             documents: List<Map<String, Any?>>,
             sessionValid: () -> Boolean,
-            handle: (Map<String, Any?>) -> Unit,
+            decode: (Map<String, Any?>) -> T?,
+            deliver: (T) -> Unit,
         ): Int {
             var rejected = 0
             for (document in documents) {
                 check(sessionValid()) { "Ditto host egress unavailable" }
-                try {
-                    handle(document)
+                val record = try {
+                    decode(document)
                 } catch (error: IllegalArgumentException) {
                     check(sessionValid()) { "Ditto host egress unavailable" }
                     rejected++
                     Log.w(TAG, DittoLiveSubscriptions.failureSummary(error, "record", collection)
                         .replace("Ditto subscriptions failed", "Rejected Ditto record"))
-                }
+                    null
+                } ?: continue
+                check(sessionValid()) { "Ditto host egress unavailable" }
+                deliver(record)
             }
             return rejected
         }
