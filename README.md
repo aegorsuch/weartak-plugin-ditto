@@ -30,6 +30,10 @@ history, or perform a live core/plugin cutover. The host release must remove its
 bundled Ditto engine before this plugin runtime is enabled. Earlier ownership,
 migration, hydration, and retirement implementations remain inactive.
 
+Host-to-plugin marker create/edit/clear continues over `ditto-v1` CoT. Native Point
+subscriptions egress to the host; direct host-to-plugin Point `apply` is unsupported
+and returns `REJECTED` without native mutation.
+
 The legacy Tracker endpoint remains disabled and non-exported. It is not part of the
 Wear OS plugin-only startup path.
 

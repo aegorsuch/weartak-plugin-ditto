@@ -69,8 +69,12 @@ variable, checks that it is present, and embeds it in `BuildConfig` and the APK.
 The plugin runtime uses this plugin-owned PDL; it does not read identity from the
 host. Anyone with the APK can recover the embedded value, so masking protects logs
 and CI configuration only, not the credential from APK recipients. Configure the
-variable as protected and masked in project CI settings; repository source cannot
-verify that project-level setting or whether a value is currently configured.
+variable as protected and masked in project/group CI settings; repository source
+cannot verify that setting or whether a value is currently configured. Current
+accessible project/group metadata does not expose `DITTO_COMMUNITY_IDENTITY`, and
+instance-variable metadata access is forbidden, so provisioning remains unverified.
+This is a release blocker: an authorized CI maintainer must confirm secure
+provisioning and a successful protected signed build before merge or release claims.
 Unsigned CI tests clear the variable before building. Users can select the embedded
 COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encrypted
 and apply on the next host start. Migration remains inactive. Do not commit the value

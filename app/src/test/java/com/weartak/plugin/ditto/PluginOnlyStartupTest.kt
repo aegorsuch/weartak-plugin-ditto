@@ -2,6 +2,7 @@
 package com.weartak.plugin.ditto
 
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.Signature
@@ -506,12 +507,15 @@ class PluginOnlyStartupTest {
     @Test
     fun `ordinary point endpoint registers after transport and is revoked before transport session closes`() {
         val events = mutableListOf<String>()
+        var nativePublishes = 0
         val executor = Executors.newSingleThreadExecutor()
         val transport = Transport(events)
         val pointHost = PointHost(events)
         val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, _, _ ->
             object : PluginOnlyEngine {
-                override fun publish(xml: String, valid: () -> Boolean) = Unit
+                override fun publish(xml: String, valid: () -> Boolean) {
+                    nativePublishes++
+                }
                 override fun startRoutes(
                     pointHost: IPointHostV1,
                     transport: PluginOnlyPliTransport,
@@ -537,6 +541,28 @@ class PluginOnlyStartupTest {
             )
             assertEquals("synthetic-session", pointHost.registrations.single().first)
             val endpoint = checkNotNull(pointHost.registrations.single().second)
+
+            val operation = PointOperationV1(
+                PointContractV1.HOST_TO_PLUGIN, PointContractV1.UPSERT, "unsupported-point", null,
+                "watch", "point", null, 1_700_000_000_000L, 0, "WATCH",
+                PointContractV1.PAYLOAD_COT_UTF8, 1,
+            )
+            assertTrue(PointContractV1.isValidOperation(operation, true))
+            val pipe = ParcelFileDescriptor.createPipe()
+            try {
+                ShadowBinder.setCallingUid(123)
+                assertEquals(
+                    PointContractV1.REJECTED,
+                    endpoint.apply("synthetic-session", operation, pipe[0]).code,
+                )
+                assertFalse(pipe[0].fileDescriptor.valid())
+            } finally {
+                ShadowBinder.setCallingUid(0)
+                pipe[0].close()
+                pipe[1].close()
+            }
+            assertEquals(0, nativePublishes)
+            assertEquals(listOf("transport-register", "point-register", "routes-start"), events)
 
             startup.stop()
             executor.submit {}.get(5, TimeUnit.SECONDS)

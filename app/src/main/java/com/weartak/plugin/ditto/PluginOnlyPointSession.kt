@@ -43,7 +43,7 @@ internal class PluginOnlyPointSession(
                 if (operation == null || operation.direction != PointContractV1.HOST_TO_PLUGIN ||
                     !PointContractV1.isValidOperation(operation, payload != null)
                 ) return PointResultV1(PointContractV1.REJECTED, null)
-                return PointResultV1(PointContractV1.UNKNOWN, null)
+                return PointResultV1(PointContractV1.REJECTED, null)
             } finally {
                 try {
                     payload?.close()
