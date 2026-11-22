@@ -726,6 +726,7 @@ class DittoPluginServiceTest {
             binder.registerHostCallback(IWearTakHostCallback.Stub.asInterface(callbackBinder))
             assertFalse(binder.getStatus().extras.containsKey(PdlModeStatus.KEY))
             assertFalse(binder.getStatus().extras.containsKey(MeshPermissionStatus.KEY))
+            assertFalse(binder.getStatus().extras.containsKey(DittoPluginBinder.RUNTIME_STATE_V1))
             binder.initializePluginV2(init(), null, null)
             assertFalse(binder.getStatus().extras.containsKey(PdlModeStatus.KEY))
             assertEquals(MeshPermissionStatus.MISSING, binder.getStatus().extras.getInt(MeshPermissionStatus.KEY))
@@ -742,11 +743,23 @@ class DittoPluginServiceTest {
             PdlModeStatus.update(IdentitySummary.Source.COMMUNITY)
             modeExecutor.runAll()
             assertEquals(2, notifications)
+
+            fun runtimeState() = binder.getStatus().extras.getInt(DittoPluginBinder.RUNTIME_STATE_V1)
+            assertEquals(DittoPluginBinder.RUNTIME_STOPPED, runtimeState())
+            binder.startPlugin()
+            modeExecutor.runAll()
+            val afterStart = notifications
+            assertTrue(afterStart > 2)
+            // Requested but unavailable runtime (and missing grants) stays requested, never STOPPED.
+            assertEquals(DittoPluginBinder.RUNTIME_FAILED, runtimeState())
+            binder.stopPlugin()
+            modeExecutor.runAll()
+            assertTrue(notifications > afterStart)
+            assertEquals(DittoPluginBinder.RUNTIME_STOPPED, runtimeState())
         } finally {
             binder.close()
             PdlModeStatus.update(null)
         }
-        assertEquals(2, notifications)
     }
 
     @Test

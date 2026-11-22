@@ -40,7 +40,13 @@ duplicate or later launches finish silently; if the marker cannot be saved or An
 dialog cannot be requested, nothing is consumed. It rearms after all permissions are
 granted. The activity returns `RESULT_OK` only when all are granted (otherwise
 `RESULT_CANCELED`) with the same extra when known, and the status callback fires on
-change. Android's dialog remains the only consent. The plugin does not import host identity, transfer Ditto
+change. Android's dialog remains the only consent. Int extra `com.weartak.plugin.ditto.runtimeState.v1`
+(authenticated, post-init) reports the mesh runtime: 1 = stopped (not started, or host
+called `stopPlugin`/`shutdownPlugin`), 2 = starting, 3 = running (routes registered;
+peer delivery not proven), 4 = start requested but runtime unavailable/failed, 5 =
+uncertain cleanup or runtime state. Requested (2-5) follows host `startPlugin`, not sync
+success, so missing Android grants never read as stopped. Changes notify the host
+callback asynchronously. The plugin does not import host identity, transfer Ditto
 history, or perform a live core/plugin cutover. The host release must remove its
 bundled Ditto engine before this plugin runtime is enabled. Earlier ownership,
 migration, hydration, and retirement implementations remain inactive.

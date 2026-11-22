@@ -67,6 +67,7 @@ class MeshPermissionStatusTest {
         assertNull(failing.missingForUserRequest())
         assertSame(Unavailable, failing.claimAutomaticPrompt())
         assertEquals(MeshPermissionStatus.MISSING, status.current())
+        assertNull(MeshPermissionStatus({ throw NoClassDefFoundError("sdk") }, prefs).current())
     }
 
     @Test

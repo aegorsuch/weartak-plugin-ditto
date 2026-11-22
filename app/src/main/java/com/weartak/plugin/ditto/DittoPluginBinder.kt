@@ -55,14 +55,19 @@ internal class DittoPluginBinder(
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
     private var closed = false
-    private var host: Host? = null
+    @Volatile private var host: Host? = null
     private var hostCallback: IWearTakHostCallback? = null
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
     private val modeListener: () -> Unit = { runOnModeExecutor(::notifyStatusChanged) }
+    /** Host asked for the mesh runtime (startPlugin) and has not stopped/shut it down since. */
+    private var runtimeRequested = false
 
     init {
-        pluginOnly.setStateListener(routeStatus::update)
+        pluginOnly.setStateListener {
+            routeStatus.update(it)
+            if (host != null) modeListener()
+        }
         PdlModeStatus.addListener(modeListener)
         MeshPermissionStatus.addListener(modeListener)
     }
@@ -101,14 +106,33 @@ internal class DittoPluginBinder(
         identitySummary.snapshot()?.let { statusExtras.putBundle(IDENTITY_SUMMARY_V1, it) }
         if (host != null) {
             PdlModeStatus.current()?.let { statusExtras.putInt(PdlModeStatus.KEY, it) }
+            statusExtras.putInt(RUNTIME_STATE_V1, runtimeStateLocked())
             // Absent extra = unknown; host must not prompt or infer grants from it.
             try {
                 meshPermissions()?.let { statusExtras.putInt(MeshPermissionStatus.KEY, it) }
             } catch (error: RuntimeException) {
                 Log.w(TAG, "Mesh permission status unavailable: ${error.javaClass.simpleName}")
+            } catch (error: LinkageError) {
+                Log.w(TAG, "Mesh permission status unavailable: ${error.javaClass.simpleName}")
             }
         }
         return PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
+    }
+
+    /**
+     * Requested-vs-stopped comes from host lifecycle calls, not from sync success, so missing
+     * Android grants or a failed start still read as requested (FAILED/UNCERTAIN, not STOPPED).
+     */
+    private fun runtimeStateLocked(): Int {
+        val state = pluginOnly.state()
+        if (state == PluginOnlyStartup.State.UNCERTAIN) return RUNTIME_UNCERTAIN
+        if (!runtimeRequested) return RUNTIME_STOPPED
+        return when (state) {
+            PluginOnlyStartup.State.STARTING -> RUNTIME_STARTING
+            PluginOnlyStartup.State.STARTED -> RUNTIME_RUNNING
+            PluginOnlyStartup.State.UNAVAILABLE -> RUNTIME_FAILED
+            PluginOnlyStartup.State.UNCERTAIN -> RUNTIME_UNCERTAIN
+        }
     }
 
     override fun initializePlugin(init: PluginInitParcel?, control: IWearTakPluginControl?) {
@@ -159,12 +183,16 @@ internal class DittoPluginBinder(
     }
 
     override fun startPlugin() = withHost {
+        runtimeRequested = true
+        modeListener()
         pluginOnly.start()
         if (pluginOnly.state() == PluginOnlyStartup.State.UNAVAILABLE) Log.w(TAG, UNAVAILABLE)
         Unit
     }
 
     override fun stopPlugin() = withHost {
+        runtimeRequested = false
+        modeListener()
         pliProfile?.clear()
         pluginOnly.stop()
         releaseRuntime()
@@ -172,6 +200,8 @@ internal class DittoPluginBinder(
     }
 
     override fun shutdownPlugin() = withHost {
+        runtimeRequested = false
+        modeListener()
         pliProfile?.clear()
         pluginOnly.invalidate()
         releaseRuntime()
@@ -351,6 +381,12 @@ internal class DittoPluginBinder(
 
     companion object {
         internal const val IDENTITY_SUMMARY_V1 = "com.weartak.plugin.ditto.identitySummary.v1"
+        internal const val RUNTIME_STATE_V1 = "com.weartak.plugin.ditto.runtimeState.v1"
+        internal const val RUNTIME_STOPPED = 1
+        internal const val RUNTIME_STARTING = 2
+        internal const val RUNTIME_RUNNING = 3
+        internal const val RUNTIME_FAILED = 4
+        internal const val RUNTIME_UNCERTAIN = 5
         private const val TAG = "DittoPlugin"
         internal const val UNAVAILABLE = "Ditto runtime inactive; check identity settings and host lifecycle"
 
