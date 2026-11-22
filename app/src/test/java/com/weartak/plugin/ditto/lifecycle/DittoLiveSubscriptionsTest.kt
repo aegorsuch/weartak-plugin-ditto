@@ -130,4 +130,20 @@ class DittoLiveSubscriptionsTest {
         assertFalse(live.awaitClosed(5_000))
         assertTrue(snapshot.closed)
     }
+
+    @Test
+    fun `failure summary locates stage without exception message`() {
+        val error = IllegalArgumentException("secret-callsign payload")
+        error.stackTrace = arrayOf(
+            StackTraceElement("java.lang.Foo", "bar", "Foo.java", 1),
+            StackTraceElement("com.weartak.plugin.ditto.document.DittoChatDocument", "decode", "DittoChatDocument.kt", 42),
+        )
+        val summary = DittoLiveSubscriptions.failureSummary(error, "receive", "chat")
+        assertEquals(
+            "Ditto subscriptions failed: stage=receive collection=chat error=IllegalArgumentException " +
+                "at=DittoChatDocument.kt:42",
+            summary,
+        )
+        assertFalse(summary.contains("secret"))
+    }
 }

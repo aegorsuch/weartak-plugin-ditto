@@ -77,7 +77,7 @@ internal class DittoLiveSubscriptions(
                 try {
                     refresh()
                 } catch (error: Exception) {
-                    fail(error)
+                    fail(error, "refresh")
                 }
             }, REFRESH_MILLIS, REFRESH_MILLIS, TimeUnit.MILLISECONDS)
         } catch (error: Exception) {
@@ -135,6 +135,7 @@ internal class DittoLiveSubscriptions(
             try {
                 executor.execute {
                     var failure: Exception? = null
+                    var stage = "documents"
                     try {
                         if (active()) {
                             val documents = snapshot.documents()
@@ -146,6 +147,7 @@ internal class DittoLiveSubscriptions(
                                 check(textUnits <= MAX_TEXT_UNITS) { "Ditto snapshot too large" }
                             }
                             check(active()) { "Ditto observer session unavailable" }
+                            stage = "receive"
                             receive(collection, documents, ::active)
                         }
                     } catch (error: Exception) {
@@ -155,16 +157,20 @@ internal class DittoLiveSubscriptions(
                             snapshot.close()
                         } catch (error: Exception) {
                             val first = failure
-                            if (first == null) failure = error else first.addSuppressed(error)
+                            if (first == null) {
+                                failure = error
+                                stage = "close"
+                            } else first.addSuppressed(error)
                         }
                         if (failure == null && active()) {
                             try {
                                 next()
                             } catch (error: Exception) {
                                 failure = error
+                                stage = "next"
                             }
                         }
-                        failure?.let(::fail)
+                        failure?.let { fail(it, stage, collection) }
                     }
                 }
                 false
@@ -176,19 +182,19 @@ internal class DittoLiveSubscriptions(
             try {
                 snapshot.close()
             } catch (error: Exception) {
-                fail(error)
+                fail(error, "close", collection)
                 return
             }
             if (!synchronized(lock) { closed }) {
-                fail(IllegalStateException("Ditto observer session unavailable"))
+                fail(IllegalStateException("Ditto observer session unavailable"), "rejected", collection)
             }
         }
     }
 
     private fun active(): Boolean = synchronized(lock) { !closed && valid() }
 
-    private fun fail(error: Exception) {
-        Log.w(TAG, "Ditto subscriptions failed: ${error.javaClass.simpleName}")
+    private fun fail(error: Exception, stage: String, collection: String? = null) {
+        Log.w(TAG, failureSummary(error, stage, collection))
         val report = synchronized(lock) {
             clean = false
             if (failureReported) false else { failureReported = true; true }
@@ -237,6 +243,14 @@ internal class DittoLiveSubscriptions(
         private const val MAX_DOCUMENTS = 4096
         private const val MAX_TEXT_UNITS = 2L * 1024 * 1024
         private const val TAG = "DittoSubscriptions"
+
+        /** Non-secret diagnostics: stage, collection, exception class and first plugin frame only. */
+        internal fun failureSummary(error: Exception, stage: String, collection: String?): String {
+            val frame = error.stackTrace.firstOrNull { it.className.startsWith("com.weartak.plugin.ditto") }
+                ?.let { "${it.fileName}:${it.lineNumber}" } ?: "unknown"
+            return "Ditto subscriptions failed: stage=$stage collection=${collection ?: "-"} " +
+                "error=${error.javaClass.simpleName} at=$frame"
+        }
 
         fun forSdk(
             ditto: Ditto,

@@ -61,7 +61,7 @@ class DittoPluginServiceTest {
         if (groups != null) {
             val lifecycle = PluginLifecycleMachine()
             lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
-            return DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle) { groups }
+            return DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle, groupFactory = { groups })
         }
         val service = Robolectric.buildService(DittoPluginService::class.java).create().get()
         return service.onBind(Intent(WearTakPluginContract.ACTION_PLUGIN_SERVICE)) as DittoPluginBinder
