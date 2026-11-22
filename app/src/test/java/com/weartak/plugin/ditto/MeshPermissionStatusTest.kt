@@ -28,6 +28,14 @@ class MeshPermissionStatusTest {
         .also { it.edit().clear().commit() }
     private val status = MeshPermissionStatus({ missing }, prefs)
 
+    private companion object {
+        val REQUIRED = arrayOf(
+            "android.permission.BLUETOOTH_ADVERTISE",
+            "android.permission.BLUETOOTH_CONNECT",
+            "android.permission.BLUETOOTH_SCAN",
+        )
+    }
+
     @After
     fun reset() {
         MeshPermissionStatus.factory = null
@@ -67,7 +75,17 @@ class MeshPermissionStatusTest {
         assertNull(failing.missingForUserRequest())
         assertSame(Unavailable, failing.claimAutomaticPrompt())
         assertEquals(MeshPermissionStatus.MISSING, status.current())
-        assertNull(MeshPermissionStatus({ throw NoClassDefFoundError("sdk") }, prefs).current())
+    }
+
+    @Test
+    fun `production probe reports actual Android grants`() {
+        val app = RuntimeEnvironment.getApplication()
+        val probe = DittoMeshPermissionProbe(app)
+        val shadow = shadowOf(app)
+        shadow.denyPermissions(*REQUIRED)
+        assertEquals(REQUIRED.toList(), probe.missingPermissions())
+        shadow.grantPermissions(*REQUIRED)
+        assertEquals(emptyList<String>(), probe.missingPermissions())
     }
 
     @Test

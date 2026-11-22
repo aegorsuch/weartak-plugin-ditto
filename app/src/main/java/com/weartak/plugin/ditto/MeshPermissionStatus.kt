@@ -87,9 +87,6 @@ internal class MeshPermissionStatus(
         probe.missingPermissions()
     } catch (error: RuntimeException) {
         unavailable(error)
-    } catch (error: LinkageError) {
-        // Ditto SDK permission helper absent/unloadable: unknown, never "granted".
-        unavailable(error)
     }
 
     private fun unavailable(error: Throwable): List<String>? {

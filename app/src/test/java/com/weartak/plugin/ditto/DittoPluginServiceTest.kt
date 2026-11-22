@@ -1,6 +1,7 @@
 package com.weartak.plugin.ditto
 
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
@@ -759,6 +760,40 @@ class DittoPluginServiceTest {
         } finally {
             binder.close()
             PdlModeStatus.update(null)
+        }
+    }
+
+    @Test
+    fun `authenticated binder publishes production granted missing and declined mesh permissions`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val app = RuntimeEnvironment.getApplication()
+        val required = arrayOf(
+            "android.permission.BLUETOOTH_ADVERTISE",
+            "android.permission.BLUETOOTH_CONNECT",
+            "android.permission.BLUETOOTH_SCAN",
+        )
+        app.getSharedPreferences("ditto_mesh_permission_prompt", Context.MODE_PRIVATE).edit().clear().commit()
+        MeshPermissionStatus.resetForTest()
+        shadowOf(app).denyPermissions(*required)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val binder = DittoPluginBinder(app, lifecycle, modeExecutor = QueuedExecutor())
+        fun published() = binder.getStatus().extras.let {
+            if (it.containsKey(MeshPermissionStatus.KEY)) it.getInt(MeshPermissionStatus.KEY) else null
+        }
+        try {
+            assertNull(published())
+            binder.initializePluginV2(init(), null, null)
+            assertEquals(MeshPermissionStatus.MISSING, published())
+            val claim = MeshPermissionStatus.forApp(app).claimAutomaticPrompt()
+            assertEquals(MeshPermissionStatus.AutomaticPrompt.Show(required.toList()), claim)
+            assertEquals(MeshPermissionStatus.DECLINED, published())
+            shadowOf(app).grantPermissions(*required)
+            assertEquals(MeshPermissionStatus.GRANTED, published())
+        } finally {
+            binder.close()
+            MeshPermissionStatus.resetForTest()
         }
     }
 

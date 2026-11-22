@@ -112,8 +112,6 @@ internal class DittoPluginBinder(
                 meshPermissions()?.let { statusExtras.putInt(MeshPermissionStatus.KEY, it) }
             } catch (error: RuntimeException) {
                 Log.w(TAG, "Mesh permission status unavailable: ${error.javaClass.simpleName}")
-            } catch (error: LinkageError) {
-                Log.w(TAG, "Mesh permission status unavailable: ${error.javaClass.simpleName}")
             }
         }
         return PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)

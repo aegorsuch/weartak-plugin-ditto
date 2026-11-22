@@ -194,7 +194,7 @@ android {
 
 val compileDittoTestFake by tasks.registering(JavaCompile::class) {
     source(fileTree("src/sdkAdapterTestFake/java") { include("**/*.java") })
-    classpath = files()
+    classpath = files(androidComponents.sdkComponents.bootClasspath)
     destinationDirectory.set(layout.buildDirectory.dir("classes/dittoTestFake"))
     options.release.set(17)
 }
