@@ -721,15 +721,44 @@ class DittoPluginServiceTest {
             val extras = binder.getStatus().extras
             assertEquals(IdentitySummary.Source.CUSTOM.wireValue, extras.getInt(PdlModeStatus.KEY))
             PdlModeStatus.update(IdentitySummary.Source.COMMUNITY)
+            assertEquals(1, notifications)
+            modeExecutor.runAll()
             assertEquals(2, notifications)
             assertEquals(IdentitySummary.Source.COMMUNITY.wireValue, binder.getStatus().extras.getInt(PdlModeStatus.KEY))
             PdlModeStatus.update(IdentitySummary.Source.COMMUNITY)
+            modeExecutor.runAll()
             assertEquals(2, notifications)
         } finally {
             binder.close()
             PdlModeStatus.update(null)
         }
         assertEquals(2, notifications)
+    }
+
+    @Test
+    fun `stale pdl mode read cannot overwrite newer saved selection`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        PdlModeStatus.update(null)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val modeExecutor = QueuedExecutor()
+        val binder = DittoPluginBinder(
+            RuntimeEnvironment.getApplication(),
+            lifecycle,
+            pdlModeReader = { IdentitySummary.Source.CUSTOM },
+            modeExecutor = modeExecutor,
+        )
+        try {
+            binder.initializePluginV2(init(), null, null)
+            PdlModeStatus.update(IdentitySummary.Source.COMMUNITY)
+            modeExecutor.runAll()
+            assertEquals(IdentitySummary.Source.COMMUNITY.wireValue, PdlModeStatus.current())
+            assertEquals(IdentitySummary.Source.COMMUNITY.wireValue, binder.getStatus().extras.getInt(PdlModeStatus.KEY))
+        } finally {
+            binder.close()
+            PdlModeStatus.update(null)
+        }
     }
 
     @Test

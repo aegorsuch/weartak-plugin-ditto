@@ -110,7 +110,7 @@ class DittoIdentityActivity : ComponentActivity() {
                 }
             }
         }
-        applySettings(null) { snapshot() }
+        applySettings(null, read = true) { snapshot() }
     }
 
     override fun onResume() {
@@ -127,8 +127,17 @@ class DittoIdentityActivity : ComponentActivity() {
         applySettings(R.string.pdl_saved) { if (value.isEmpty()) selectCustom() else saveCustom(value) }
     }
 
-    private fun applySettings(success: Int?, operation: PdlOwnedSettings.() -> PdlSettingsView) {
+    private fun publishMode(read: Boolean, token: Long, source: IdentitySummary.Source?) {
+        if (read) PdlModeStatus.updateIfCurrent(token, source) else PdlModeStatus.update(source)
+    }
+
+    private fun applySettings(
+        success: Int?,
+        read: Boolean = false,
+        operation: PdlOwnedSettings.() -> PdlSettingsView,
+    ) {
         busy = true
+        val token = PdlModeStatus.readToken()
         worker.execute {
             val result = try {
                 Result.success(settings.operation())
@@ -143,7 +152,7 @@ class DittoIdentityActivity : ComponentActivity() {
                 busy = false
                 result.onSuccess {
                     view = it
-                    PdlModeStatus.update(it.identitySummarySource())
+                    publishMode(read, token, it.identitySummarySource())
                     if (success != null) {
                         editingCustom = false
                         toast(success)
@@ -152,7 +161,7 @@ class DittoIdentityActivity : ComponentActivity() {
                     if (it is IllegalArgumentException) {
                         toast(R.string.invalid_pdl)
                     } else {
-                        if (view == null) PdlModeStatus.update(null)
+                        if (view == null) publishMode(read, token, null)
                         toast(R.string.identity_unavailable)
                     }
                 }

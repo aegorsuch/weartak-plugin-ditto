@@ -10,17 +10,34 @@ import java.util.concurrent.CopyOnWriteArraySet
 internal object PdlModeStatus {
     const val KEY = "com.weartak.plugin.ditto.pdlMode.v1"
 
-    @Volatile
+    private val lock = Any()
     private var mode: Int? = null
+    private var generation = 0L
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
 
-    fun current(): Int? = mode
+    fun current(): Int? = synchronized(lock) { mode }
 
+    /** Token for a background read; publish with [updateIfCurrent]. */
+    fun readToken(): Long = synchronized(lock) { generation }
+
+    /** Authoritative update after a settings operation completes. */
     fun update(source: IdentitySummary.Source?) {
+        publish(source, null)
+    }
+
+    /** Publishes a read result unless a newer update occurred since [token]. */
+    fun updateIfCurrent(token: Long, source: IdentitySummary.Source?) {
+        publish(source, token)
+    }
+
+    private fun publish(source: IdentitySummary.Source?, token: Long?) {
         val next = source?.wireValue
-        if (mode == next) return
-        mode = next
-        listeners.forEach { it() }
+        val changed = synchronized(lock) {
+            if (token != null && token != generation) return
+            generation++
+            (mode != next).also { mode = next }
+        }
+        if (changed) listeners.forEach { it() }
     }
 
     fun addListener(listener: () -> Unit) {

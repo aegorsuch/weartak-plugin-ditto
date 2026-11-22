@@ -58,7 +58,7 @@ internal class DittoPluginBinder(
     private var hostCallback: IWearTakHostCallback? = null
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
-    private val modeListener: () -> Unit = ::notifyStatusChanged
+    private val modeListener: () -> Unit = { runOnModeExecutor(::notifyStatusChanged) }
 
     init {
         pluginOnly.setStateListener(routeStatus::update)
@@ -305,10 +305,15 @@ internal class DittoPluginBinder(
     }
 
     private fun refreshPdlMode() {
+        val token = PdlModeStatus.readToken()
+        runOnModeExecutor { PdlModeStatus.updateIfCurrent(token, pdlModeReader()) }
+    }
+
+    private fun runOnModeExecutor(task: () -> Unit) {
         try {
-            modeExecutor.execute { PdlModeStatus.update(pdlModeReader()) }
+            modeExecutor.execute(task)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            Log.w(TAG, "PDL mode refresh unavailable")
+            Log.w(TAG, "PDL mode work unavailable")
         }
     }
 
