@@ -69,11 +69,12 @@ variable, checks that it is present, and embeds it in `BuildConfig` and the APK.
 The plugin runtime uses this plugin-owned PDL; it does not read identity from the
 host. Anyone with the APK can recover the embedded value, so masking protects logs
 and CI configuration only, not the credential from APK recipients. Configure the
-the variable as protected and masked in project/group CI settings. Authorized
+variable as protected and masked in project/group CI settings. Authorized
 metadata-only verification confirmed the plugin project variable is present, protected,
-masked, raw, and scoped to `*`; its value was not read or printed. The protected-main
-signed build runs after merge and must still verify that the configured input is
-consumed successfully before any signed artifact is treated as release-ready.
+masked, raw, and scoped to `*`; the value was never printed, committed, or persisted
+to files. The protected-main signed build runs after merge and must still verify
+that the configured input is consumed successfully before any signed artifact is
+treated as release-ready.
 Unsigned CI tests clear the variable before building. Users can select the embedded
 COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encrypted
 and apply on the next host start. Migration remains inactive. Do not commit the value
@@ -85,8 +86,8 @@ signer, and ARMv7 native libraries before artifact delivery or device testing. T
 current TAK.gov default is `main`.
 Existing signing checks and protected default-branch restrictions remain required.
 There is no release or mirror publisher: the signed job only retains expiring CI
-artifacts. No project settings, token allowlists, credentials, or publishing
-configuration are changed by this work.
+artifacts. CI scripts do not change project settings, token allowlists, credentials,
+or publishing configuration.
 
 Downstream pipelines currently run unsigned build/tests only. Signing remains
 limited to protected default-branch pushes until an independently verified upstream
