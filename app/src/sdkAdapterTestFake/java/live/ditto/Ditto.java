@@ -6,6 +6,7 @@ public final class Ditto {
     public int startCalls;
     public int stopCalls;
     public int closeCalls;
+    public int refreshPermissionCalls;
     public boolean failStart;
     public boolean failStop;
     public boolean failClose;
@@ -23,6 +24,10 @@ public final class Ditto {
         if (failStop) {
             throw new IllegalStateException("synthetic stop failure");
         }
+    }
+
+    public void refreshPermissions() {
+        refreshPermissionCalls++;
     }
 
     public void close() {

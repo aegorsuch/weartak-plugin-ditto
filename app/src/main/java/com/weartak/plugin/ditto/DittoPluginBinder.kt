@@ -60,6 +60,10 @@ internal class DittoPluginBinder(
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
     private val modeListener: () -> Unit = { runOnModeExecutor(::notifyStatusChanged) }
+    private val permissionListener: () -> Unit = {
+        modeListener()
+        pluginOnly.refreshPermissions()
+    }
     /** Host asked for the mesh runtime (startPlugin) and has not stopped/shut it down since. */
     private var runtimeRequested = false
 
@@ -69,7 +73,7 @@ internal class DittoPluginBinder(
             if (host != null) modeListener()
         }
         PdlModeStatus.addListener(modeListener)
-        MeshPermissionStatus.addListener(modeListener)
+        MeshPermissionStatus.addListener(permissionListener)
     }
 
     private data class Host(val uid: Int, val packageName: String)
@@ -259,7 +263,7 @@ internal class DittoPluginBinder(
         host = null
         hostCallback = null
         PdlModeStatus.removeListener(modeListener)
-        MeshPermissionStatus.removeListener(modeListener)
+        MeshPermissionStatus.removeListener(permissionListener)
         modeExecutor.shutdown()
         identitySummary.close()
         pliProfile?.clear()

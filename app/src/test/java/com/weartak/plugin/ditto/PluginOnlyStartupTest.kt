@@ -1141,6 +1141,98 @@ class PluginOnlyStartupTest {
     }
 
     @Test
+    fun `permission refresh reaches running engine through admission without restart`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val starts = java.util.concurrent.atomic.AtomicInteger()
+        val refreshes = java.util.concurrent.atomic.AtomicInteger()
+        lateinit var admit: (() -> Unit) -> Unit
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, gate, _ ->
+            admit = gate
+            admit { starts.incrementAndGet() }
+            object : PluginOnlyEngine {
+                override fun publish(xml: String, valid: () -> Boolean) = Unit
+                override fun close() = Unit
+                override fun shutdownProven() = true
+                override fun refreshPermissions() = admit { refreshes.incrementAndGet() }
+            }
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            // Grant arriving while startup is queued is serialized behind it, then applied.
+            startup.start()
+            startup.refreshPermissions()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertEquals(1, refreshes.get())
+
+            startup.refreshPermissions()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(2, refreshes.get())
+            assertEquals(1, starts.get())
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.refreshPermissions()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(2, refreshes.get())
+            assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `failed permission refresh fails closed and is not applied while uncertain`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val refreshes = java.util.concurrent.atomic.AtomicInteger()
+        val allowCleanup = CountDownLatch(1)
+        val cleaned = CountDownLatch(1)
+        lateinit var admit: (() -> Unit) -> Unit
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, gate, _ ->
+            admit = gate
+            admit {}
+            object : PluginOnlyEngine {
+                override fun publish(xml: String, valid: () -> Boolean) = Unit
+                override fun close() {
+                    assertTrue(allowCleanup.await(5, TimeUnit.SECONDS))
+                    cleaned.countDown()
+                }
+                override fun shutdownProven() = true
+                override fun refreshPermissions() {
+                    refreshes.incrementAndGet()
+                    throw IllegalStateException("synthetic refresh failure")
+                }
+            }
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            startup.refreshPermissions()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (startup.state() == PluginOnlyStartup.State.STARTED && System.nanoTime() < deadline) {
+                Thread.yield()
+            }
+            // Cleanup is held, so shutdown is unproven: never reported running or stopped.
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            assertEquals(1, refreshes.get())
+            assertThrows(IllegalStateException::class.java) { admit { fail("Unexpected native admission") } }
+            startup.refreshPermissions()
+            allowCleanup.countDown()
+            assertTrue(cleaned.await(5, TimeUnit.SECONDS))
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(1, refreshes.get())
+        } finally {
+            allowCleanup.countDown()
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun `unregister result does not gate local restart eligibility`() {
         val executor = Executors.newSingleThreadExecutor()
         val prefs = RuntimeEnvironment.getApplication()

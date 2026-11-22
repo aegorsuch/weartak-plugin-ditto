@@ -45,8 +45,12 @@ change. Android's dialog remains the only consent. Int extra `com.weartak.plugin
 called `stopPlugin`/`shutdownPlugin`), 2 = starting, 3 = running (routes registered;
 peer delivery not proven), 4 = start requested but runtime unavailable/failed, 5 =
 uncertain cleanup or runtime state. Requested (2-5) follows host `startPlugin`, not sync
-success, so missing Android grants never read as stopped. Changes notify the host
-callback asynchronously. The plugin does not import host identity, transfer Ditto
+success, so missing Android grants never read as stopped. Ditto 4.14.7 `startSync` does not
+reject missing grants; permission-gated transports stay idle until grants change. When the
+plugin observes a grant change (prompt result or its screen resuming) it calls
+`Ditto.refreshPermissions()` on a current running engine only, serialized behind startup or
+cleanup and never restarting sync; a failed refresh fails closed (uncertain cleanup). Changes
+notify the host callback asynchronously. The plugin does not import host identity, transfer Ditto
 history, or perform a live core/plugin cutover. The host release must remove its
 bundled Ditto engine before this plugin runtime is enabled. Earlier ownership,
 migration, hydration, and retirement implementations remain inactive.
