@@ -3,13 +3,22 @@ package com.weartak.plugin.ditto.group
 import com.weartak.plugin.ditto.document.DittoChatDocument
 import com.weartak.plugin.ditto.document.DittoCotDocument
 import com.weartak.plugin.ditto.document.DittoMapDocument
+import com.weartak.plugin.ditto.document.DittoPliTransport
 import com.weartak.plugin.ditto.document.DittoTrackDocument
+import com.weartak.plugin.ditto.document.DittoTrackWriter
+import com.weartak.plugin.ditto.document.TrackWriteReceipt
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.GeneralSecurityException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import live.ditto.DittoDocumentId
+import live.ditto.DittoWriteTransactionResult
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -544,6 +553,210 @@ class PrivateGroupsTest {
         }
         assertEquals("weartak-private-2", groups.encodeTrack(trackInput())["format"])
         assertEquals("weartak-private-2", groups.encodeAlert(mapInput(DittoMapDocument.Collection.ALERT))["format"])
+    }
+
+    @Test
+    fun `parsed pli uses private group preparation and rejects stale selection`() {
+        val xml = "<event version='2.0' uid='watch' type='a-f-G-U-C' time='2023-11-14T22:13:20Z' " +
+            "start='2023-11-14T22:13:20Z' stale='2023-11-14T22:14:20Z' how='m-g' access='Undefined'>" +
+            "<point lat='38.0' lon='-77.0' hae='100.0' ce='5.0' le='7.0'/>" +
+            "<detail><contact callsign='WATCH'/><uid Droid='watch'/><track speed='0.0'/>" +
+            "<weartak_location timeMillis='1700000000000'/></detail></event>"
+        val input = DittoPliTransport.parse(xml, DittoPliTransport.Metadata("peer", "4.14.7", "Twatch"))
+        val groups = group(MemoryBlob())
+        groups.importMembership("SpringLake", id, key, select = true)
+        val prepared = groups.prepareTrack(input)
+        val privateDocument = groups.release(prepared)
+        assertEquals("weartak-private-2", privateDocument["format"])
+        assertFalse(privateDocument.toString().contains("38.0"))
+        val plaintext = groups.decrypt(PrivateEnvelope.fromDocument(privateDocument), PrivateContentKind.LOCATION)
+        try {
+            assertEquals("watch", JSONObject(String(plaintext)).getString("_id"))
+        } finally {
+            plaintext.fill(0)
+        }
+        val stale = groups.prepareTrack(input)
+        groups.select(COMMUNITY)
+        assertThrows(StalePublication::class.java) { groups.release(stale) }
+    }
+
+    @Test
+    fun `inactive track writer submits immutable scoped PLI and validates receipts`() {
+        val xml = "<event version='2.0' uid='watch' type='a-f-G-U-C' time='2023-11-14T22:13:20Z' " +
+            "start='2023-11-14T22:13:20Z' stale='2023-11-14T22:14:20Z' how='m-g' access='Undefined'>" +
+            "<point lat='38.0' lon='-77.0' hae='100.0' ce='5.0' le='7.0'/>" +
+            "<detail><contact callsign='WATCH'/><uid Droid='watch'/><track speed='0.0'/>" +
+            "<weartak_location timeMillis='1700000000000'/></detail></event>"
+        val metadata = DittoPliTransport.Metadata("peer", "4.14.7", "Twatch")
+        val groups = group(MemoryBlob())
+        val communityId = DittoDocumentId("watch")
+        val privateId = DittoDocumentId("generated")
+        groups.importMembership("SpringLake", id, key)
+        var calls = 0
+        val writer = DittoTrackWriter(groups) { document ->
+            calls++
+            assertThrows(UnsupportedOperationException::class.java) {
+                (document as MutableMap<String, Any?>)["extra"] = true
+            }
+            if (document["format"] == "weartak-private-2") {
+                assertFalse(document.toString().contains("38.0"))
+                TrackWriteReceipt(privateId, listOf(DittoWriteTransactionResult.Inserted(privateId, "track")))
+            } else {
+                assertEquals("watch", document["_id"])
+                TrackWriteReceipt(communityId, listOf(DittoWriteTransactionResult.Updated(communityId, "track")))
+            }
+        }
+        writer.publish(xml, metadata)
+        groups.select(groups.options().last().id)
+        writer.publish(xml, metadata)
+        assertEquals(2, calls)
+
+        val badReceipts = listOf(
+            TrackWriteReceipt(privateId, emptyList()),
+            TrackWriteReceipt(privateId, listOf(
+                DittoWriteTransactionResult.Inserted(privateId, "track"),
+                DittoWriteTransactionResult.Updated(privateId, "track"),
+            )),
+            TrackWriteReceipt(privateId, listOf(DittoWriteTransactionResult.Inserted(privateId, "other"))),
+            TrackWriteReceipt(privateId, listOf(DittoWriteTransactionResult.Inserted(communityId, "track"))),
+            TrackWriteReceipt(privateId, listOf(DittoWriteTransactionResult.Removed(privateId, "track"))),
+        )
+        for (receipt in badReceipts) {
+            assertThrows(IllegalStateException::class.java) {
+                DittoTrackWriter(groups) { receipt }.publish(xml, metadata)
+            }
+        }
+        val failure = IllegalStateException("synthetic transaction failure")
+        assertSame(failure, assertThrows(IllegalStateException::class.java) {
+            DittoTrackWriter(groups) { throw failure }.publish(xml, metadata)
+        })
+        groups.select(COMMUNITY)
+        assertThrows(IllegalStateException::class.java) {
+            DittoTrackWriter(groups) {
+                TrackWriteReceipt(privateId, listOf(DittoWriteTransactionResult.Inserted(privateId, "track")))
+            }.publish(xml, metadata)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DittoTrackWriter(groups) { throw AssertionError("Malformed PLI submitted") }
+                .publish("<invalid/>", metadata)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DittoTrackWriter(groups) { throw AssertionError("Foreign PLI submitted") }
+                .publish(xml, metadata, "another-watch")
+        }
+        assertThrows(IllegalStateException::class.java) {
+            DittoTrackWriter(groups) { throw AssertionError("Expired PLI submitted") }
+                .publish(xml, metadata, "watch") { false }
+        }
+    }
+
+    @Test
+    fun `inactive track writer serializes selection through submission`() {
+        val xml = "<event version='2.0' uid='watch' type='a-f-G-U-C' time='2023-11-14T22:13:20Z' " +
+            "start='2023-11-14T22:13:20Z' stale='2023-11-14T22:14:20Z' how='m-g' access='Undefined'>" +
+            "<point lat='38.0' lon='-77.0' hae='100.0' ce='5.0' le='7.0'/>" +
+            "<detail><contact callsign='WATCH'/><uid Droid='watch'/><track speed='0.0'/>" +
+            "<weartak_location timeMillis='1700000000000'/></detail></event>"
+        val groups = group(MemoryBlob())
+        groups.importMembership("SpringLake", id, key)
+        val selected = groups.options().last().id
+        val writing = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val selecting = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val writer = DittoTrackWriter(groups) {
+                writing.countDown()
+                check(finish.await(5, TimeUnit.SECONDS))
+                val documentId = DittoDocumentId("watch")
+                TrackWriteReceipt(documentId, listOf(DittoWriteTransactionResult.Inserted(documentId, "track")))
+            }
+            val write = executor.submit { writer.publish(xml, DittoPliTransport.Metadata("peer", "4.14.7", "Twatch")) }
+            assertTrue(writing.await(5, TimeUnit.SECONDS))
+            val change = executor.submit { selecting.countDown(); groups.select(selected) }
+            assertTrue(selecting.await(5, TimeUnit.SECONDS))
+            assertThrows(TimeoutException::class.java) { change.get(200, TimeUnit.MILLISECONDS) }
+            finish.countDown()
+            write.get(5, TimeUnit.SECONDS)
+            change.get(5, TimeUnit.SECONDS)
+            assertEquals(selected, groups.selected())
+        } finally {
+            finish.countDown()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun `track write and group selection share one critical section`() {
+        val groups = group(MemoryBlob())
+        groups.importMembership("SpringLake", id, key)
+        val privateId = groups.options().last().id
+        val prepared = groups.prepareTrack(trackInput())
+        val writing = CountDownLatch(1)
+        val finishWrite = CountDownLatch(1)
+        val selecting = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val write = executor.submit {
+                groups.writePreparedTrack(prepared) { document ->
+                    assertEquals("watch", document["_id"])
+                    writing.countDown()
+                    check(finishWrite.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(writing.await(5, TimeUnit.SECONDS))
+            val select = executor.submit {
+                selecting.countDown()
+                groups.select(privateId)
+            }
+            assertTrue(selecting.await(5, TimeUnit.SECONDS))
+            assertThrows(TimeoutException::class.java) { select.get(200, TimeUnit.MILLISECONDS) }
+            finishWrite.countDown()
+            write.get(5, TimeUnit.SECONDS)
+            select.get(5, TimeUnit.SECONDS)
+            assertEquals(privateId, groups.selected())
+            assertThrows(StalePublication::class.java) {
+                groups.writePreparedTrack(prepared) { fail("Already written") }
+            }
+        } finally {
+            finishWrite.countDown()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun `track write rejects stale foreign reentrant and wrong kind publication`() {
+        val groups = group(MemoryBlob())
+        groups.importMembership("SpringLake", id, key)
+        val privateId = groups.options().last().id
+        val stale = groups.prepareTrack(trackInput())
+        groups.select(privateId)
+        assertThrows(StalePublication::class.java) {
+            groups.writePreparedTrack(stale) { fail("Stale write") }
+        }
+        val other = group(MemoryBlob())
+        val foreign = other.prepareTrack(trackInput())
+        groups.select(COMMUNITY)
+        assertThrows(StalePublication::class.java) {
+            groups.writePreparedTrack(foreign) { fail("Foreign write") }
+        }
+        val chat = groups.prepareChat(chatXml(), "peer")
+        assertThrows(IllegalArgumentException::class.java) {
+            groups.writePreparedTrack(chat) { fail("Wrong publication kind") }
+        }
+        val prepared = groups.prepareTrack(trackInput())
+        assertThrows(IllegalStateException::class.java) {
+            groups.writePreparedTrack(prepared) { groups.select(privateId) }
+        }
+        assertEquals(COMMUNITY, groups.selected())
+        groups.select(privateId)
+        assertEquals(privateId, groups.selected())
+        groups.writePreparedTrack(groups.prepareTrack(trackInput())) { document ->
+            assertEquals("weartak-private-2", document["format"])
+            assertFalse(document.toString().contains("38.0"))
+        }
     }
 
     @Test

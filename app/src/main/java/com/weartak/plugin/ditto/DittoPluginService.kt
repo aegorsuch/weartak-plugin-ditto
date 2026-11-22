@@ -21,7 +21,9 @@ class DittoPluginService : Service() {
             Log.w("DittoPlugin", "Binding rejected: ${transition.reason}")
             return null
         }
-        return DittoPluginBinder(this, lifecycle).also { binder = it }
+        return DittoPluginBinder(
+            this, lifecycle,
+        ).also { binder = it }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {

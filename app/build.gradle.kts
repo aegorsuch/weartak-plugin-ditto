@@ -6,7 +6,6 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.util.Base64
-import java.util.zip.ZipFile
 import org.gradle.BuildAdapter
 import org.gradle.BuildResult
 import com.weartak.version.WearVersion
@@ -14,6 +13,7 @@ import com.weartak.version.WearVersion
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val releaseSigningVariableNames = listOf(
@@ -57,6 +57,20 @@ if (providers.environmentVariable("CI").isPresent && releaseBuildRequested) {
 
 val wearVersion = WearVersion.resolve(rootDir.toPath(), System.getenv(), releaseSigningConfigured)
 
+val communityPdl = providers.environmentVariable("DITTO_COMMUNITY_IDENTITY").orNull
+    ?.trim()
+    ?.filterNot { it == ' ' || it == '\t' || it == '\r' || it == '\n' }
+    .orEmpty()
+if (providers.environmentVariable("CI").isPresent && releaseBuildRequested && communityPdl.isEmpty()) {
+    throw GradleException("DITTO_COMMUNITY_IDENTITY is required for CI release builds.")
+}
+if (communityPdl.isNotEmpty() &&
+    (communityPdl.length > 65535 || !communityPdl.matches(Regex("[A-Za-z0-9_-]+={0,2}")) ||
+        communityPdl.length % 4 == 1 || ('=' in communityPdl && communityPdl.length % 4 != 0))
+) {
+    throw GradleException("DITTO_COMMUNITY_IDENTITY has invalid encoding.")
+}
+
 val sdkPath = providers.gradleProperty("weartakPluginSdkAar").orNull
     ?: throw GradleException("Set -PweartakPluginSdkAar to the verified combined WearTAK SDK AAR.")
 val sdkFile = file(sdkPath)
@@ -74,68 +88,11 @@ sdkFile.inputStream().use { input ->
 }
 val sdkHash = sdkDigest.digest().joinToString("") { "%02x".format(it) }
 val approvedSdkHashes = setOf(
-    "6ec84b18e1c8ac6b4be727083c4ea7a572150b521384270212434c239e5a1e0b",
-    "8f911b81ac85e691ad182097fe0ef0f00ffa0d2da3442d3d2f03c5ec2529184f",
+    "1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80",
+    "a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16",
 )
 if (sdkHash !in approvedSdkHashes) {
     throw GradleException("WearTAK SDK AAR does not match the pinned combined SDK hash.")
-}
-
-val hostServicesSdkPath = providers.gradleProperty("weartakHostServicesSdkAar").orNull
-    ?: throw GradleException("Set -PweartakHostServicesSdkAar to the verified host-services SDK AAR.")
-val hostServicesSdkFile = file(hostServicesSdkPath)
-if (!File(hostServicesSdkPath).isAbsolute || !hostServicesSdkFile.isFile) {
-    throw GradleException("weartakHostServicesSdkAar must be an absolute path to an existing file.")
-}
-val approvedHostServicesSdkEntryHashes = mapOf(
-    "AndroidManifest.xml" to "2a76559914cc535daaa2f9f486351ff47f1436f5d2f11c86fc9c2985957d8caf",
-    "R.txt" to "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "classes.jar" to "7aa37dfec4731f343e3d727385608b1645f8ff15541af3eef69cc8bf2a2ba1a3",
-    "proguard.txt" to "0834f3b925448c7fca332d58dd50cbf73e30ba0199bfce3dd39a638a88f6b05d",
-    "META-INF/com/android/build/gradle/aar-metadata.properties" to
-        "9cc8517bbdf06d879f57a2cfd6f8c6914e48800d443421cd850971945f98e7b2",
-)
-ZipFile(hostServicesSdkFile).use { archive ->
-    val archiveEntries = archive.entries().asSequence()
-        .filterNot { it.isDirectory }
-        .toList()
-    if (archiveEntries.size != approvedHostServicesSdkEntryHashes.size) {
-        throw GradleException("Host-services SDK AAR contains unexpected entries.")
-    }
-    val actualEntries = archiveEntries
-        .associate { entry ->
-            val digest = MessageDigest.getInstance("SHA-256")
-            archive.getInputStream(entry).use { input ->
-                if (entry.name == "AndroidManifest.xml" || entry.name == "proguard.txt") {
-                    val canonicalText = input.readBytes().toString(Charsets.UTF_8)
-                        .replace("\r\n", "\n")
-                        .replace("\r", "\n")
-                    digest.update(canonicalText.toByteArray(Charsets.UTF_8))
-                } else {
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        digest.update(buffer, 0, count)
-                    }
-                }
-            }
-            entry.name to digest.digest().joinToString("") { "%02x".format(it) }
-        }
-    if (actualEntries != approvedHostServicesSdkEntryHashes) {
-        val differences = (actualEntries.keys + approvedHostServicesSdkEntryHashes.keys)
-            .distinct()
-            .sorted()
-            .filter { actualEntries[it] != approvedHostServicesSdkEntryHashes[it] }
-            .joinToString { name ->
-                val actual = actualEntries[name] ?: "missing"
-                val expected = approvedHostServicesSdkEntryHashes[name] ?: "absent"
-                "$name=$actual (expected $expected)"
-            }
-        throw GradleException(
-            "Host-services SDK AAR contents do not match the pinned core contract build: $differences",
-        )
-    }
 }
 
 val releaseKeystoreFile = if (releaseSigningConfigured) {
@@ -196,6 +153,7 @@ android {
         targetSdk = 34
         versionCode = wearVersion.code
         versionName = wearVersion.name
+        buildConfigField("String", "DITTO_COMMUNITY_IDENTITY", "\"$communityPdl\"")
     }
 
     compileOptions {
@@ -205,6 +163,7 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures {
         buildConfig = true
+        compose = true
     }
     testOptions { unitTests.isIncludeAndroidResources = true }
     signingConfigs {
@@ -231,7 +190,6 @@ android {
             }
         }
     }
-    sourceSets.getByName("test").java.srcDir("src/sdkAdapter/java")
 }
 
 val compileDittoTestFake by tasks.registering(JavaCompile::class) {
@@ -249,10 +207,15 @@ val dittoTestFakeJar by tasks.registering(Jar::class) {
 
 dependencies {
     implementation(files(sdkFile))
-    implementation(files(hostServicesSdkFile))
     implementation("live.ditto:ditto:4.14.7")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
+    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.wear.compose:compose-material:1.4.0")
+    implementation("androidx.wear.compose:compose-foundation:1.4.0")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core:1.7.5")
     testCompileOnly("live.ditto:ditto:4.14.7")
     testRuntimeOnly(files(dittoTestFakeJar))
     testImplementation("junit:junit:4.13.2")

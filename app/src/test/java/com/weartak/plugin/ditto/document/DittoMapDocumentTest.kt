@@ -69,6 +69,23 @@ class DittoMapDocumentTest {
     }
 
     @Test
+    fun `core emergency events can be published as mapitems`() {
+        val emergency = point.copy(
+            uid = "alert-1",
+            type = "b-a-o",
+            eventCallsign = "EAGLE&#10;Help",
+            detailXml = "<detail><contact callsign='EAGLE&#10;Help'/>" +
+                "<emergency type='Help'>EAGLE</emergency></detail>",
+        )
+        val result = DittoMapDocument.encode(emergency)
+        assertEquals("b-a-o", result["w"])
+        assertEquals("EAGLE&#10;Help", result["c"])
+        assertEquals("synthetic-watch", DittoCotDocument.decode(result).author)
+        assertEquals("b-a-o-can", DittoMapDocument.encode(emergency.copy(type = "b-a-o-can"))["w"])
+        assertEquals("b-a-g", DittoMapDocument.encode(emergency.copy(type = "b-a-g"))["w"])
+    }
+
+    @Test
     fun `invalid unsupported and sensitive inputs fail closed`() {
         val invalid = listOf(
             point.copy(uid = ""), point.copy(peerKey = "#weartakcommand enrollserver"),
@@ -77,7 +94,7 @@ class DittoMapDocumentTest {
             point.copy(timeMillis = 0), point.copy(staleMillis = point.timeMillis - 1),
             point.copy(latitude = 90.01), point.copy(longitude = Double.NaN),
             point.copy(hae = Double.POSITIVE_INFINITY), point.copy(ce = Double.NaN),
-            point.copy(type = "t-x-d-d"), point.copy(type = "a-f-G-U-C"), point.copy(type = "b-a-g"),
+            point.copy(type = "t-x-d-d"), point.copy(type = "a-f-G-U-C"),
             point.copy(collection = DittoMapDocument.Collection.ALERT, type = "a-h-G"),
             point.copy(detailXml = "<detail>"),
             point.copy(detailXml = "<detail><remarks>&#35;weartakcommand enrollserver</remarks></detail>"),

@@ -45,6 +45,20 @@ class TrackerDittoServiceTest {
     }
 
     @Test
+    fun `service recreation reuses process ownership state`() {
+        val intent = Intent(DittoContractV1.TRACKER_ACTION).setComponent(component)
+        val first = Robolectric.buildService(TrackerDittoServiceV1::class.java).create()
+        val firstBinder = checkNotNull(first.get().onBind(intent))
+        first.destroy()
+        val second = Robolectric.buildService(TrackerDittoServiceV1::class.java).create()
+        try {
+            assertSame(firstBinder, second.get().onBind(intent))
+        } finally {
+            second.destroy()
+        }
+    }
+
+    @Test
     @Config(sdk = [30])
     fun `even explicit discovery returns no binder on Android 11`() {
         val controller = Robolectric.buildService(TrackerDittoServiceV1::class.java).create()

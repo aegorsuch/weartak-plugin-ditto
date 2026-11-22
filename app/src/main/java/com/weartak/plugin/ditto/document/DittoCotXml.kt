@@ -36,6 +36,59 @@ internal object DittoCotXml {
     fun parseEvent(xml: String): Element =
         parse(xml).also { require(it.tagName == "event") { "Malformed Ditto CoT" } }
 
+    /** Extract validated event detail without changing its fingerprint-sensitive spelling. */
+    fun eventDetail(xml: String): String {
+        var index = 0
+        var depth = 0
+        var start = -1
+        while (index < xml.length) {
+            val open = xml.indexOf('<', index)
+            if (open < 0) break
+            val terminator = when {
+                xml.startsWith("<!--", open) -> "-->"
+                xml.startsWith("<![CDATA[", open) -> "]]>"
+                xml.startsWith("<?", open) -> "?>"
+                else -> null
+            }
+            if (terminator != null) {
+                val end = xml.indexOf(terminator, open + 2)
+                require(end >= 0) { "Malformed Ditto XML" }
+                index = end + terminator.length
+                continue
+            }
+            val closing = xml.startsWith("</", open)
+            var cursor = open + if (closing) 2 else 1
+            val nameStart = cursor
+            while (cursor < xml.length && !xml[cursor].isWhitespace() && xml[cursor] != '/' && xml[cursor] != '>') cursor++
+            val name = xml.substring(nameStart, cursor)
+            var quote: Char? = null
+            while (cursor < xml.length) {
+                val character = xml[cursor]
+                if (quote != null) {
+                    if (character == quote) quote = null
+                } else if (character == '\'' || character == '"') {
+                    quote = character
+                } else if (character == '>') break
+                cursor++
+            }
+            require(cursor < xml.length) { "Malformed Ditto XML" }
+            val selfClosing = !closing && xml.substring(open, cursor).trimEnd().endsWith("/")
+            if (closing) {
+                depth--
+                if (depth == 1 && name == "detail" && start >= 0) {
+                    val detail = xml.substring(start, cursor + 1)
+                    parseDetail(detail)
+                    return detail
+                }
+            } else {
+                if (depth == 1 && name == "detail") start = open
+                if (!selfClosing) depth++
+            }
+            index = cursor + 1
+        }
+        throw IllegalArgumentException("Missing marker detail")
+    }
+
     private fun parse(xml: String): Element {
         require(!xml.contains("<!DOCTYPE", ignoreCase = true) &&
             !xml.contains("<!ENTITY", ignoreCase = true)) { "DTD/entity in Ditto XML" }

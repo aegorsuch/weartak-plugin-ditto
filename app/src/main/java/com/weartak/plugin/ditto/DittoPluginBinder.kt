@@ -44,6 +44,10 @@ internal class DittoPluginBinder(
     private val communityControl: CommunityControlCandidate =
         CommunityControlCandidate(CommunityHostTrust(context.packageManager)::matches),
     private val runtimeOwner: DittoRuntimeOwner = DittoRuntimeOwner(),
+    private val pliProfile: DittoPliProfile? = null,
+    private val pluginOnly: PluginOnlyStartup = PluginOnlyStartup.production(context),
+    private val identitySummary: IdentitySummary = IdentitySummary(),
+    private val preactivation: PluginPreactivation? = null,
     groupFactory: () -> PrivateGroups = { PrivateGroups.forApp(context) },
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
@@ -52,15 +56,19 @@ internal class DittoPluginBinder(
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
 
+    init {
+        pluginOnly.setStateListener(routeStatus::update)
+    }
+
     private data class Host(val uid: Int, val packageName: String)
 
     override fun getPluginInfo() = bootstrapRead {
         PluginInfoParcel(
             pluginId = BuildConfig.APPLICATION_ID,
-            displayName = "WearTAK Ditto (development)",
+            displayName = context.getString(R.string.app_name),
             versionName = BuildConfig.VERSION_NAME,
             packageName = BuildConfig.APPLICATION_ID,
-            description = "Ditto runtime unavailable",
+            description = context.getString(R.string.plugin_description),
         )
     }
 
@@ -68,10 +76,25 @@ internal class DittoPluginBinder(
         PluginCapabilitiesParcel(externalSettingsActivity = true)
     }
     override fun getApiVersion() = bootstrapRead { WearTakPluginContract.CONTRACT_API_VERSION }
-    override fun getStatus() = bootstrapRead { PluginStatusParcel(lifecycle.snapshot(), UNAVAILABLE) }
+    override fun getStatus() = bootstrapRead {
+        val extras = if (host != null) pliProfile?.acknowledgment() else null
+        val message = when (preactivation?.state() ?: PluginPreactivation.State.UNAVAILABLE) {
+            PluginPreactivation.State.PENDING -> "Ditto preactivation pending"
+            PluginPreactivation.State.UNCERTAIN -> "Ditto preactivation state uncertain"
+            PluginPreactivation.State.UNAVAILABLE -> when (pluginOnly.state()) {
+                PluginOnlyStartup.State.UNAVAILABLE -> UNAVAILABLE
+                PluginOnlyStartup.State.STARTING -> "Ditto startup in progress"
+                PluginOnlyStartup.State.STARTED -> "Ditto routes registered; peer delivery not confirmed"
+                PluginOnlyStartup.State.UNCERTAIN -> "Ditto runtime state uncertain"
+            }
+        }
+        val statusExtras = extras?.let { Bundle(it) } ?: Bundle()
+        identitySummary.snapshot()?.let { statusExtras.putBundle(IDENTITY_SUMMARY_V1, it) }
+        PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
+    }
 
     override fun initializePlugin(init: PluginInitParcel?, control: IWearTakPluginControl?) {
-        initialize(init)
+        initialize(init, control, false)
     }
 
     override fun initializePluginV2(
@@ -79,7 +102,7 @@ internal class DittoPluginBinder(
         control: IWearTakPluginControl?,
         controlV2: IWearTakPluginHostControlV2?,
     ) {
-        initialize(init)
+        initialize(init, control, true)
     }
 
     override fun initializePluginV3(
@@ -88,10 +111,10 @@ internal class DittoPluginBinder(
         controlV2: IWearTakPluginHostControlV2?,
         controlV3: IWearTakPluginHostControlV3?,
     ) {
-        initialize(init)
+        initialize(init, control, true)
     }
 
-    private fun initialize(init: PluginInitParcel?) = synchronized(lock) {
+    private fun initialize(init: PluginInitParcel?, control: IWearTakPluginControl?, acceptsProfile: Boolean) = synchronized(lock) {
         checkOpen()
         val uid = Binder.getCallingUid()
         if (init == null || init.pluginIdExpected != BuildConfig.APPLICATION_ID ||
@@ -110,27 +133,28 @@ internal class DittoPluginBinder(
             Log.w(TAG, "Plugin initialization rejected: ${transition.reason}")
         } else {
             host = proposed
-            routeStatus.initialize(init)
-            communityControl.initialize(uid, init.hostPackageName, init.hostExtras)
+            routeStatus.initialize(init, pluginOnly.state())
+            if (acceptsProfile) pliProfile?.initialize(init.hostExtras) else pliProfile?.clear()
+            pluginOnly.initialize(uid, init.hostPackageName, init.hostExtras, control)
         }
     }
 
     override fun startPlugin() = withHost {
-        communityControl.start()
-        if (runtimeOwner.requestStart() == StartSyncResult.BLOCKED_MISSING_PROVISIONING_AND_HANDOFF) {
-            Log.w(TAG, UNAVAILABLE)
-        }
+        pluginOnly.start()
+        if (pluginOnly.state() == PluginOnlyStartup.State.UNAVAILABLE) Log.w(TAG, UNAVAILABLE)
         Unit
     }
 
     override fun stopPlugin() = withHost {
-        communityControl.invalidate()
+        pliProfile?.clear()
+        pluginOnly.stop()
         releaseRuntime()
         dispatch(PluginLifecycleEvent.HOST_STOPPED)
     }
 
     override fun shutdownPlugin() = withHost {
-        communityControl.invalidate()
+        pliProfile?.clear()
+        pluginOnly.invalidate()
         releaseRuntime()
         dispatch(PluginLifecycleEvent.HOST_SHUTDOWN)
         routeStatus.shutdown()
@@ -181,7 +205,9 @@ internal class DittoPluginBinder(
     internal fun close() = synchronized(lock) {
         closed = true
         host = null
-        communityControl.close()
+        identitySummary.close()
+        pliProfile?.clear()
+        pluginOnly.close()
         releaseRuntime()
         routeStatus.close()
         lifecycle.dispatch(PluginLifecycleEvent.RESET)
@@ -269,7 +295,8 @@ internal class DittoPluginBinder(
     }
 
     companion object {
+        internal const val IDENTITY_SUMMARY_V1 = "com.weartak.plugin.ditto.identitySummary.v1"
         private const val TAG = "DittoPlugin"
-        internal const val UNAVAILABLE = "Ditto runtime and identity provisioning unavailable"
+        internal const val UNAVAILABLE = "Ditto runtime inactive; check identity settings and host lifecycle"
     }
 }

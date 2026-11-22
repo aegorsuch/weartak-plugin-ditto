@@ -41,15 +41,53 @@ javac -d .gradle\version-tests buildSrc\src\main\java\com\weartak\version\WearVe
 if ($LASTEXITCODE -eq 0) { java -cp .gradle\version-tests WearVersionTest }
 ```
 
+## Pinned plugin SDK
+
+`prepare_pinned_plugin_sdk.sh` fetches core commit
+`86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3`, verifies its tree, and builds
+the combined SDK using this repository's `plugin-sdk.json` pin. The core builder
+verifies the SDK source tree, overlay and platform AAR hash. On Linux it normalizes
+supported ZIP file modes before enforcing the full SDK hash. The core builder
+restricts the job token to the SDK fetch and clears it before SDK checkout and
+Gradle; this wrapper also keeps it out of core checkout. Failed preparation removes
+the output and temporary inputs. The separate host-services AAR must not be added:
+its ownership classes are included in the combined SDK.
+
+Run the isolated transition checks with a verified SDK AAR:
+
+```sh
+sh ci/test_sdk_transition_fake.sh /absolute/path/to/sdk.aar
+```
+
+These checks use synthetic credentials and do not establish live CI access.
+
 ## Release readiness
 
-This consumer is not production-ready merely because canonical version resolution
-works. The current TAK.gov default is feature branch
-`aegorsuch-weartak-313-ditto-plugin-extraction`, not a stable release branch.
+The protected signed build requires `DITTO_COMMUNITY_IDENTITY`, matching core's
+Community PDL input. The signed job consumes it as a GitLab CI environment
+variable, checks that it is present, and embeds it in `BuildConfig` and the APK.
+The plugin runtime uses this plugin-owned PDL; it does not read identity from the
+host. Anyone with the APK can recover the embedded value, so masking protects logs
+and CI configuration only, not the credential from APK recipients. Configure the
+variable as protected and masked in project/group CI settings. Authorized
+metadata-only verification confirmed the plugin project variable is present, protected,
+masked, raw, and scoped to `*`; the value was never printed, committed, or persisted
+to files. The protected-main signed build runs after merge and must still verify
+that the configured input is consumed successfully before any signed artifact is
+treated as release-ready.
+Unsigned CI tests clear the variable before building. Users can select the embedded
+COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encrypted
+and apply on the next host start. Migration remains inactive. Do not commit the value
+or print it in job logs.
+
+The protected-main signed build is a post-merge release/install gate, not a prerequisite
+for merging the source change. It must confirm the merged source SHA, canonical version,
+signer, and ARMv7 native libraries before artifact delivery or device testing. The
+current TAK.gov default is `main`.
 Existing signing checks and protected default-branch restrictions remain required.
 There is no release or mirror publisher: the signed job only retains expiring CI
-artifacts. No project settings, token allowlists, credentials, or publishing
-configuration are changed by this work.
+artifacts. CI scripts do not change project settings, token allowlists, credentials,
+or publishing configuration.
 
 Downstream pipelines currently run unsigned build/tests only. Signing remains
 limited to protected default-branch pushes until an independently verified upstream

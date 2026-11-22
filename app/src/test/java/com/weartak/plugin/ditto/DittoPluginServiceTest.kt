@@ -20,6 +20,8 @@ import android.widget.Switch
 import com.weartak.plugin.ditto.group.GroupBlobStore
 import com.weartak.plugin.ditto.group.GroupSettings
 import com.weartak.plugin.ditto.group.PrivateGroups
+import com.weartak.plugin.ditto.lifecycle.DittoRuntimeActivationGate
+import com.weartak.plugin.ditto.lifecycle.DittoRuntimeOwner
 import com.weartak.plugin.sdk.WearTakPluginContract
 import com.weartak.plugin.sdk.aidl.IWearTakHostCallback
 import com.weartak.plugin.sdk.lifecycle.PluginLifecycleEvent
@@ -27,6 +29,8 @@ import com.weartak.plugin.sdk.lifecycle.PluginLifecycleMachine
 import com.weartak.plugin.sdk.model.PluginInitParcel
 import com.weartak.plugin.sdk.model.PluginLifecycleState
 import com.weartak.plugin.sdk.model.SettingsApplyMode
+import com.weartak.plugin.sdk.ditto.v1.DittoContractV1
+import com.weartak.plugin.sdk.ditto.v1.IDittoHostControlV1
 import com.weartak.plugin.sdk.routestatus.RouteConnectionState
 import com.weartak.plugin.sdk.routestatus.RouteStatusContract
 import com.weartak.plugin.sdk.routestatus.RouteStatusResultCode
@@ -159,6 +163,33 @@ class DittoPluginServiceTest {
     fun resetCaller() = ShadowBinder.reset()
 
     @Test
+    fun `preactivation does not start legacy runtime when controls are missing`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        var creations = 0
+        val owner = DittoRuntimeOwner(
+            runtimeFactory = { creations++; error("native runtime must not start") },
+            activationGate = DittoRuntimeActivationGate { true },
+        )
+        val preactivation = PluginPreactivation(
+            { true }, { _, _ -> true }, FakeRecoveryFence(), PreactivationProcessGate(), {},
+        )
+        val binder = DittoPluginBinder(
+            RuntimeEnvironment.getApplication(), lifecycle, runtimeOwner = owner, preactivation = preactivation,
+        )
+        try {
+            binder.initializePluginV2(init(), null, null)
+            binder.startPlugin()
+            assertEquals(0, creations)
+            assertEquals(PluginPreactivation.State.UNAVAILABLE, preactivation.state())
+        } finally {
+            binder.close()
+        }
+    }
+
+    @Test
     fun `service requires expected action and signature permission`() {
         val service = Robolectric.buildService(DittoPluginService::class.java).create().get()
         assertNull(service.onBind(Intent("unexpected")))
@@ -174,6 +205,12 @@ class DittoPluginServiceTest {
         )
         assertTrue(activity.exported)
         assertEquals(WearTakPluginContract.PERMISSION_BIND_PLUGIN, activity.permission)
+        val identityActivity = app.packageManager.getActivityInfo(
+            ComponentName(app, DittoIdentityActivity::class.java),
+            PackageManager.MATCH_DISABLED_COMPONENTS,
+        )
+        assertFalse(identityActivity.enabled)
+        assertFalse(identityActivity.exported)
         val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)
         assertNotNull(launch)
         assertEquals(Intent.ACTION_MAIN, launch!!.action)
@@ -208,12 +245,57 @@ class DittoPluginServiceTest {
             dittoPermissions += "android.permission.BLUETOOTH_ADMIN"
             dittoPermissions += "android.permission.ACCESS_COARSE_LOCATION"
         }
+
         if (Build.VERSION.SDK_INT <= 32) dittoPermissions += "android.permission.ACCESS_FINE_LOCATION"
         val requestedPermissions = packageInfo.requestedPermissions.orEmpty().toSet()
         assertEquals(
             dittoPermissions + "${app.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
             requestedPermissions,
         )
+    }
+
+    @Test
+    fun `plugin and launcher show edge sync title`() {
+        val app = RuntimeEnvironment.getApplication()
+        val binder = boundBinder()
+        try {
+            assertEquals("Ditto Edge Sync", binder.pluginInfo.displayName)
+            val summary = checkNotNull(binder.status.extras.getBundle(DittoPluginBinder.IDENTITY_SUMMARY_V1))
+            assertEquals(setOf("version", "revision", "availability"), summary.keySet())
+            assertEquals(1, summary.getInt("version"))
+            assertEquals(1L, summary.getLong("revision"))
+            assertEquals(0, summary.getInt("availability"))
+            assertEquals("Ditto Edge Sync", app.packageManager.getApplicationLabel(app.applicationInfo).toString())
+        } finally {
+            binder.close()
+        }
+    }
+
+    @Test
+    fun `summary follows binder closure and a new binder has a fresh epoch`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val summary = IdentitySummary()
+        val binder = DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle, identitySummary = summary)
+        binder.initializePlugin(init(), null)
+        val session = summary.beginSession("test-session")
+        assertTrue(summary.publish(session, IdentitySummary.Source.CUSTOM, false, false))
+        val active = checkNotNull(binder.status.extras.getBundle(DittoPluginBinder.IDENTITY_SUMMARY_V1))
+        assertEquals("test-session", active.getString("sessionId"))
+        binder.close()
+        assertFalse(summary.publish(session, IdentitySummary.Source.NONE, true, true))
+        assertThrows(SecurityException::class.java) { binder.status }
+
+        val next = boundBinder()
+        try {
+            val fresh = checkNotNull(next.status.extras.getBundle(DittoPluginBinder.IDENTITY_SUMMARY_V1))
+            assertEquals(1L, fresh.getLong("revision"))
+            assertEquals(0, fresh.getInt("availability"))
+        } finally {
+            next.close()
+        }
     }
 
     @Test
@@ -243,6 +325,20 @@ class DittoPluginServiceTest {
             val meshToggle = switches(activity.findViewById(android.R.id.content)).single()
             assertEquals(activity.getString(R.string.mesh_permission_opt_in), meshToggle.text)
             assertFalse(meshToggle.isChecked)
+            val permissionMessages = listOf(
+                R.string.mesh_permission_inactive,
+                R.string.mesh_permission_missing,
+                R.string.mesh_permission_ready_inactive,
+                R.string.mesh_permission_opted_out,
+                R.string.mesh_permission_request_error,
+            ).map(activity::getString)
+            assertTrue(permissionMessages.all {
+                it.contains("host", ignoreCase = true) ||
+                    it.contains("does not report runtime state", ignoreCase = true) ||
+                    it.contains("does not stop Ditto", ignoreCase = true)
+            })
+            assertTrue(permissionMessages.none { it.contains("sync is inactive", ignoreCase = true) })
+            assertTrue(activity.getString(R.string.group_inactive_notice).contains("Other routes are not private"))
             val saved = Bundle()
             controller.saveInstanceState(saved)
             assertEquals("Lake", saved.getString("pendingImportName"))
@@ -269,6 +365,45 @@ class DittoPluginServiceTest {
         binder.shutdownPlugin()
         binder.initializePluginV2(init(), null, null)
         assertEquals(PluginLifecycleState.SHUTDOWN, binder.getStatus().state)
+    }
+
+    @Test
+    fun `lifecycle acknowledges only negotiated live lease and clears on stop`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val owner = TrackerDittoOwnership({ it == hostUid }, object : TrackerOwnershipRuntime {
+            override fun canAcquireLease() = true
+            override fun stopAndProveStopped() = true
+        })
+        val profile = DittoPliProfile(owner)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val binder = DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle, pliProfile = profile)
+        val session = Binder()
+        val control = object : IDittoHostControlV1.Stub() {
+            override fun quiesceBundledEngine() = true
+        }
+        try {
+            binder.initializePluginV2(init(), null, null)
+            assertFalse(binder.getStatus().extras.containsKey(DittoPliProfile.PROFILE))
+            val lease = owner.acquire(session, control)
+            assertEquals(DittoContractV1.LEASE_ACQUIRED, lease.status)
+            val request = init().copy(hostExtras = Bundle().apply {
+                putInt(DittoPliProfile.PROFILE, 1)
+                putBinder(DittoPliProfile.SESSION, session)
+                putLong(DittoPliProfile.GENERATION, lease.generation)
+            })
+            binder.initializePluginV2(request, null, null)
+            val extras = binder.getStatus().extras
+            assertEquals(1, extras.getInt(DittoPliProfile.PROFILE))
+            assertSame(session, extras.getBinder(DittoPliProfile.SESSION))
+            assertEquals(lease.generation, extras.getLong(DittoPliProfile.GENERATION))
+            binder.stopPlugin()
+            assertFalse(binder.getStatus().extras.containsKey(DittoPliProfile.PROFILE))
+            assertEquals(DittoContractV1.LEASE_STOPPED, owner.release(session, lease.generation).status)
+        } finally {
+            binder.close()
+        }
     }
 
     @Test
@@ -381,7 +516,7 @@ class DittoPluginServiceTest {
     }
 
     @Test
-    fun `community capability is only tracked after host initialization and invalidated on stop`() {
+    fun `ordinary host initialization does not adopt community identity control`() {
         installCaller(hostPackage, hostUid)
         ShadowBinder.setCallingUid(hostUid)
         val lifecycle = PluginLifecycleMachine()
@@ -395,7 +530,7 @@ class DittoPluginServiceTest {
         })
         assertFalse(candidate.hasCandidate)
         binder.initializePluginV2(init, null, null)
-        assertTrue(candidate.hasCandidate)
+        assertFalse(candidate.hasCandidate)
         assertEquals(DittoPluginBinder.UNAVAILABLE, binder.getStatus().message)
         binder.stopPlugin()
         assertFalse(candidate.hasCandidate)

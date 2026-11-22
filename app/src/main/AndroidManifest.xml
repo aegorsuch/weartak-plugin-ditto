@@ -7,6 +7,10 @@
         android:name="com.weartak.plugin.ditto.permission.BIND_TRACKER_DITTO_V1"
         android:knownCerts="@string/tracker_release_signer_sha256"
         android:protectionLevel="signature|knownSigner" />
+    <permission
+        android:name="com.weartak.plugin.ditto.permission.BIND_DITTO_RUNTIME_V1"
+        android:knownCerts="@string/tracker_release_signer_sha256"
+        android:protectionLevel="signature|knownSigner" />
 
     <uses-feature android:name="android.hardware.type.watch" android:required="true" />
 
@@ -20,10 +24,15 @@
 
     <application
         android:allowBackup="false"
-        android:label="WearTAK Ditto (development)">
+        android:label="@string/app_name">
         <meta-data
             android:name="com.google.android.wearable.standalone"
             android:value="true" />
+        <activity
+            android:name=".DittoIdentityActivity"
+            android:enabled="false"
+            android:exported="false"
+            android:permission="com.weartak.plugin.permission.BIND_PLUGIN" />
         <activity
             android:name=".GroupActivity"
             android:exported="true"
@@ -47,5 +56,10 @@
             android:enabled="false"
             android:exported="false"
             android:permission="com.weartak.plugin.ditto.permission.BIND_TRACKER_DITTO_V1" />
+        <service
+            android:name=".runtime.DittoRuntimeServiceV1"
+            android:enabled="false"
+            android:exported="false"
+            android:permission="com.weartak.plugin.ditto.permission.BIND_DITTO_RUNTIME_V1" />
     </application>
 </manifest>

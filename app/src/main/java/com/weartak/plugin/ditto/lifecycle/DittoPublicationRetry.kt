@@ -21,7 +21,7 @@ internal class DittoPublicationRetry(
     val job: Job = scope.launch {
         combine(ledger.changes, allowed) { _, enabled -> enabled }.collectLatest { enabled ->
             var wait = INITIAL_MS
-            while (enabled && ledger.hasPending()) {
+            while (enabled && ledger.hasRetryablePending()) {
                 delay(wait)
                 ledger.retry(write, onError)
                 wait = (wait * 2).coerceAtMost(MAX_MS)

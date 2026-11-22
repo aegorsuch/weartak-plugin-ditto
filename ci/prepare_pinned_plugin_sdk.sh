@@ -1,26 +1,40 @@
 #!/bin/sh
+set +x
 set -eu
+umask 077
 
 PROJECT_ROOT="${CI_PROJECT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
-CORE_BUILDER_COMMIT="00290203f9a6bb09870c53f2cdac0e110ed88125"
-HOST_SERVICES_SDK_COMMIT="cbe74590547bab276e6afa0ae3904cc37fcf1507"
+CORE_BUILDER_COMMIT="86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3"
+CORE_BUILDER_TREE="b73301802e4031ffe5fcae7429775e77a295bb5b"
 CORE_REPOSITORY="https://git.tak.gov/core/weartak-core/wearos-tak-civ.git"
 
-if [ "${CI:-}" = "true" ] && [ -z "${CI_JOB_TOKEN:-}" ]; then
-    echo "GitLab CI_JOB_TOKEN is required in CI" >&2
-    exit 1
-fi
 mkdir -p "$PROJECT_ROOT/.gradle"
 SDK_AAR="$PROJECT_ROOT/.gradle/verified-weartak-plugin-sdk-release.aar"
 rm -f "$SDK_AAR"
-HOST_SDK_AAR="$PROJECT_ROOT/.gradle/verified-weartak-plugin-host-services-sdk-release.aar"
-rm -f "$HOST_SDK_AAR"
+if [ -z "${CI_JOB_TOKEN:-}" ]; then
+    echo "GitLab CI_JOB_TOKEN is required for the pinned SDK" >&2
+    exit 1
+fi
+unset job_token
+job_token=$CI_JOB_TOKEN
+unset CI_JOB_TOKEN
 WORK_ROOT="$(mktemp -d "$PROJECT_ROOT/.gradle/ci-plugin-sdk.XXXXXX")"
-trap 'rm -rf "$WORK_ROOT"' EXIT
+published=false
+trap 'unset job_token; if [ "$published" != true ]; then rm -f "$SDK_AAR"; fi; rm -rf "$WORK_ROOT"' EXIT
+trap 'exit 1' HUP INT TERM
+
+for name in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
+    case "$name" in
+        GIT_SSL_CAINFO|GIT_SSL_CAPATH) ;;
+        *) unset "$name" ;;
+    esac
+done
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_TERMINAL_PROMPT=0
 
 ASKPASS="$WORK_ROOT/askpass.sh"
-if [ -n "${CI_JOB_TOKEN:-}" ]; then
-    cat > "$ASKPASS" <<'EOF'
+cat > "$ASKPASS" <<'EOF'
 #!/bin/sh
 case "$1" in
     *Username*) printf '%s\n' 'gitlab-ci-token' ;;
@@ -28,69 +42,58 @@ case "$1" in
     *) exit 1 ;;
 esac
 EOF
-    chmod 700 "$ASKPASS"
-fi
+chmod 700 "$ASKPASS"
 
 CORE_ROOT="$WORK_ROOT/core"
 mkdir -p "$CORE_ROOT"
-git -C "$CORE_ROOT" init --quiet
+git -C "$CORE_ROOT" -c core.hooksPath=/dev/null init --quiet --template=
 git -C "$CORE_ROOT" remote add origin "$CORE_REPOSITORY"
 
 INPUTS="
 ci/build_plugin_sdk.sh
+ci/build_plugin_sdk.py
+ci/NormalizeSdkAarModes.java
 ci/plugin-sdk.json
 ci/plugin-sdk-transport/.gitattributes
 ci/plugin-sdk-transport/overlay-source.sha256
 ci/plugin-sdk-transport/transport-v1-overlay.zip
 "
 (
-    export GIT_TERMINAL_PROMPT=0
-    if [ -n "${CI_JOB_TOKEN:-}" ]; then
-        export GIT_ASKPASS="$ASKPASS"
-    else
-        unset GIT_ASKPASS
-        export GCM_INTERACTIVE=never
-    fi
+    export GIT_ASKPASS="$ASKPASS"
+    export CI_JOB_TOKEN="$job_token"
     echo "Fetching pinned core SDK build inputs" >&2
-    git -C "$CORE_ROOT" fetch --quiet --depth=1 --filter=blob:none origin "$CORE_BUILDER_COMMIT"
-    echo "Materializing pinned core SDK build inputs" >&2
-    for path in $INPUTS; do
-        git -C "$CORE_ROOT" cat-file -e "$CORE_BUILDER_COMMIT:$path"
-    done
-    git -C "$CORE_ROOT" -c core.autocrlf=false checkout "$CORE_BUILDER_COMMIT" -- $INPUTS
-    echo "Fetching pinned host-services SDK source" >&2
-    git -C "$CORE_ROOT" fetch --quiet --depth=1 --filter=blob:none origin "$HOST_SERVICES_SDK_COMMIT"
-    HOST_INPUTS="
-gradle/libs.versions.toml
-weartak-plugin-host-services-sdk
-"
-    for path in $HOST_INPUTS; do
-        git -C "$CORE_ROOT" cat-file -e "$HOST_SERVICES_SDK_COMMIT:$path"
-    done
-    git -C "$CORE_ROOT" -c core.autocrlf=false checkout "$HOST_SERVICES_SDK_COMMIT" -- $HOST_INPUTS
+    if ! git -C "$CORE_ROOT" -c credential.helper= -c http.followRedirects=false \
+        -c core.hooksPath=/dev/null fetch --quiet --depth=1 origin "$CORE_BUILDER_COMMIT" >/dev/null 2>&1; then
+        echo "Pinned core source fetch failed" >&2
+        exit 1
+    fi
 )
-unset CI_JOB_TOKEN
+echo "Materializing pinned core inputs without job token" >&2
+[ "$(git -C "$CORE_ROOT" rev-parse "$CORE_BUILDER_COMMIT^{tree}")" = "$CORE_BUILDER_TREE" ] || {
+    echo "Unexpected core SDK builder tree" >&2; exit 1;
+}
+for path in $INPUTS; do
+    git -C "$CORE_ROOT" cat-file -e "$CORE_BUILDER_COMMIT:$path"
+done
+git -C "$CORE_ROOT" -c core.hooksPath=/dev/null -c core.autocrlf=false \
+    checkout "$CORE_BUILDER_COMMIT" -- $INPUTS
+cp "$PROJECT_ROOT/ci/plugin-sdk.json" "$CORE_ROOT/ci/plugin-sdk.json"
 
 case "$(uname -s)" in
     Linux*)
         SDK_PLATFORM="linux"
-        (cd "$CORE_ROOT" && sh ci/build_plugin_sdk.sh) >&2
+        (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" sh ci/build_plugin_sdk.sh) >&2
         ;;
     MINGW*|MSYS*|CYGWIN*)
         SDK_PLATFORM="windows"
-        (cd "$CORE_ROOT" && python ci/build_plugin_sdk.py) >&2
+        (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" python ci/build_plugin_sdk.py) >&2
         ;;
     *)
         echo "Unsupported plugin SDK build platform" >&2
         exit 1
         ;;
 esac
-
-HOST_SDK_ROOT="$CORE_ROOT/weartak-plugin-host-services-sdk"
-GRADLE="$GRADLE_USER_HOME/wrapper/dists/gradle-8.14.5-bin/690y85m0j9nfaub7xoiayko8a/gradle-8.14.5/bin/gradle"
-[ -x "$GRADLE" ] || { echo "Verified Gradle 8.14.5 launcher is unavailable" >&2; exit 1; }
-"$GRADLE" -p "$HOST_SDK_ROOT" assembleRelease --no-daemon --max-workers=2 \
-    -Pkotlin.compiler.execution.strategy=in-process --console=plain >&2
+unset job_token
 
 PIN="$CORE_ROOT/ci/plugin-sdk.json"
 SDK_COMMIT="$(jq -er .commit "$PIN")"
@@ -103,17 +106,7 @@ EXPECTED_SHA="$(jq -er ".release_sha256.$SDK_PLATFORM" "$PIN")"
 ACTUAL_SHA="$(sha256sum "$SOURCE_AAR" | awk '{print $1}')"
 [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || { echo "Unexpected plugin SDK AAR hash" >&2; exit 1; }
 cp "$SOURCE_AAR" "$SDK_AAR"
-HOST_SOURCE_AAR="$HOST_SDK_ROOT/build/outputs/aar/weartak-plugin-host-services-sdk-release.aar"
-[ -f "$HOST_SOURCE_AAR" ] || { echo "Pinned host-services SDK AAR was not produced" >&2; exit 1; }
-HOST_CLASSES_DIR="$WORK_ROOT/host-sdk-classes"
-mkdir -p "$HOST_CLASSES_DIR"
-(cd "$HOST_CLASSES_DIR" && jar xf "$HOST_SOURCE_AAR" classes.jar)
-HOST_CLASSES_SHA="$(sha256sum "$HOST_CLASSES_DIR/classes.jar" | awk '{print $1}')"
-[ "$HOST_CLASSES_SHA" = "7aa37dfec4731f343e3d727385608b1645f8ff15541af3eef69cc8bf2a2ba1a3" ] || {
-    echo "Unexpected host-services SDK contract classes" >&2; exit 1;
-}
-HOST_SOURCE_SHA="$(sha256sum "$HOST_SOURCE_AAR" | awk '{print $1}')"
-cp "$HOST_SOURCE_AAR" "$HOST_SDK_AAR"
-HOST_COPIED_SHA="$(sha256sum "$HOST_SDK_AAR" | awk '{print $1}')"
-[ "$HOST_COPIED_SHA" = "$HOST_SOURCE_SHA" ] || { echo "Host-services SDK AAR copy checksum mismatch" >&2; exit 1; }
+SDK_COPIED_SHA="$(sha256sum "$SDK_AAR" | awk '{print $1}')"
+[ "$SDK_COPIED_SHA" = "$EXPECTED_SHA" ] || { echo "Plugin SDK AAR copy checksum mismatch" >&2; exit 1; }
+published=true
 printf '%s\n' "$SDK_AAR"

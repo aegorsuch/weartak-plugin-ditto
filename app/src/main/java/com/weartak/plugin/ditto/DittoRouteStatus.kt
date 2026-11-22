@@ -10,6 +10,7 @@ import com.weartak.plugin.sdk.routestatus.RouteStatusResultCode
 import com.weartak.plugin.sdk.routestatus.aidl.IPluginRouteStatusControlV1
 import com.weartak.plugin.sdk.routestatus.model.PluginRouteStatusParcel
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 
 internal class DittoRouteStatus(private val executor: ExecutorService) {
@@ -23,7 +24,7 @@ internal class DittoRouteStatus(private val executor: ExecutorService) {
         val death: IBinder.DeathRecipient,
     )
 
-    fun initialize(init: PluginInitParcel) = synchronized(lock) {
+    fun initialize(init: PluginInitParcel, runtimeState: PluginOnlyStartup.State) = synchronized(lock) {
         if (closed) return
         val extras = init.hostExtras
         val binder = extras.getBinder(RouteStatusContract.EXTRA_CONTROL)
@@ -58,28 +59,54 @@ internal class DittoRouteStatus(private val executor: ExecutorService) {
             session = current
         }
         val selected = requireNotNull(current)
-        executor.execute {
-            synchronized(lock) {
-                if (closed || session !== selected) return@execute
-            }
-            try {
-                val status = PluginRouteStatusParcel(
-                    routeId = ROUTE_ID,
-                    label = "Ditto",
-                    state = RouteConnectionState.DISCONNECTED,
-                    statusText = "Runtime unavailable",
-                    sequence = sequence.incrementAndGet(),
-                    changedAtEpochMillis = System.currentTimeMillis(),
-                )
-                val result = selected.control.reportRouteStatus(status)
-                if (result != RouteStatusResultCode.OK) {
-                    Log.w(TAG, "Route status report rejected: $result")
+        report(selected, runtimeState)
+    }
+
+    fun update(runtimeState: PluginOnlyStartup.State) {
+        val selected = synchronized(lock) {
+            if (closed) return
+            session
+        } ?: return
+        report(selected, runtimeState)
+    }
+
+    private fun report(selected: Session, runtimeState: PluginOnlyStartup.State) {
+        val (connectionState, statusText) = when (runtimeState) {
+            PluginOnlyStartup.State.UNAVAILABLE ->
+                RouteConnectionState.DISCONNECTED to "Runtime unavailable"
+            PluginOnlyStartup.State.STARTING ->
+                RouteConnectionState.CONNECTING to "Ditto runtime starting"
+            PluginOnlyStartup.State.STARTED ->
+                RouteConnectionState.CONNECTED to "Routes ready locally; peer delivery not confirmed"
+            PluginOnlyStartup.State.UNCERTAIN ->
+                RouteConnectionState.ERROR to "Runtime state uncertain"
+        }
+        try {
+            executor.execute {
+                synchronized(lock) {
+                    if (closed || session !== selected) return@execute
                 }
-            } catch (_: RemoteException) {
-                Log.w(TAG, "Route status host unavailable")
-            } catch (_: SecurityException) {
-                Log.w(TAG, "Route status host rejected caller")
+                try {
+                    val status = PluginRouteStatusParcel(
+                        routeId = ROUTE_ID,
+                        label = "Ditto",
+                        state = connectionState,
+                        statusText = statusText,
+                        sequence = sequence.incrementAndGet(),
+                        changedAtEpochMillis = System.currentTimeMillis(),
+                    )
+                    val result = selected.control.reportRouteStatus(status)
+                    if (result != RouteStatusResultCode.OK) {
+                        Log.w(TAG, "Route status report rejected: $result")
+                    }
+                } catch (_: RemoteException) {
+                    Log.w(TAG, "Route status host unavailable")
+                } catch (_: SecurityException) {
+                    Log.w(TAG, "Route status host rejected caller")
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            Log.w(TAG, "Route status update could not be scheduled")
         }
     }
 

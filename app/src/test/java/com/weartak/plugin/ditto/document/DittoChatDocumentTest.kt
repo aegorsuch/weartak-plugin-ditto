@@ -5,6 +5,27 @@ import org.junit.Test
 import org.w3c.dom.Element
 
 class DittoChatDocumentTest {
+    @Test
+    fun `core chat builder output maps to a Ditto chat document`() {
+        val xml = "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>" +
+            "<event version='2.0' uid='GeoChat.watch-1.room-1.message-1' type='b-t-f' " +
+            "time='2026-10-21T14:18:18.469Z' start='2026-10-21T14:18:18.469Z' " +
+            "stale='2026-10-22T14:18:18.469Z' how='h-g-i-g-o' access='Undefined'>" +
+            "<point lat='41.0' lon='-87.0' hae='100.0' ce='4.0' le='5.0'/>" +
+            "<detail><__chat parent='RootContactGroup' groupOwner='false' messageId='message-1' " +
+            "chatroom='Room' id='room-1' senderCallsign='EAGLE'><chatgrp uid0='watch-1' " +
+            "id='room-1' uid1='room-1'/></__chat><link uid='watch-1' type='a-f-G-U-C' " +
+            "relation='p-p'/><remarks source='watch-1' to='room-1' " +
+            "time='2026-10-21T14:18:18.469Z'>Hello</remarks>" +
+            "<marti><dest callsign='Room'/></marti></detail></event>"
+        val encoded = DittoChatDocument.encode(xml, "synthetic-peer")
+        val decoded = DittoChatDocument.decode(encoded)
+        assertEquals("message-1", encoded["_id"])
+        assertEquals("watch-1", decoded.author)
+        assertEquals("GeoChat.watch-1.room-1.message-1", decoded.uid)
+        assertEquals("Hello", element(decoded, "remarks").textContent)
+    }
+
     private fun nativeChat(): Map<String, Any?> = mapOf(
         "_id" to "message-1", "_v" to 2, "_r" to false,
         "a" to "remote-peer", "b" to 1_700_000_000_000L,
