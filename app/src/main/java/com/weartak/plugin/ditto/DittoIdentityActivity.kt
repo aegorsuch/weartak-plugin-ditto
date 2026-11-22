@@ -186,7 +186,7 @@ class DittoIdentityActivity : ComponentActivity() {
     @Deprecated("Android permission result callback")
     override fun onRequestPermissionsResult(
         requestCode: Int,
-        permissions: Array<out String>,
+        permissions: Array<String>,
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -249,7 +249,7 @@ private fun DittoIdentityPage(
                     SelectableChip(
                         modifier = Modifier.fillMaxWidth().testTag("ditto-pdl-community"),
                         selected = selected == IdentitySummary.Source.COMMUNITY,
-                        onClick = onCommunity,
+                        onClick = { onCommunity() },
                         enabled = enabled,
                         label = { Text(stringResource(R.string.community_pdl), maxLines = 3, overflow = TextOverflow.Ellipsis) },
                         secondaryLabel = { Text(stringResource(R.string.community_pdl), maxLines = 3, overflow = TextOverflow.Ellipsis) },
@@ -260,7 +260,7 @@ private fun DittoIdentityPage(
                     SelectableChip(
                         modifier = Modifier.fillMaxWidth().testTag("ditto-pdl-custom"),
                         selected = selected == IdentitySummary.Source.CUSTOM,
-                        onClick = onCustom,
+                        onClick = { onCustom() },
                         enabled = enabled,
                         label = { Text(stringResource(R.string.custom_pdl), maxLines = 3, overflow = TextOverflow.Ellipsis) },
                         secondaryLabel = {
