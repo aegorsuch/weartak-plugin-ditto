@@ -9,8 +9,19 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/project/ci"
 cp "$ROOT/ci/plugin-sdk.json" "$WORK/project/ci/plugin-sdk.json"
-python -c '
+if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+    PYTHON="python3"
+elif command -v py >/dev/null 2>&1 && py -3 --version >/dev/null 2>&1; then
+    PYTHON="py -3"
+elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+    PYTHON="python"
+else
+    echo "Python 3 is required" >&2
+    exit 1
+fi
+$PYTHON -c '
 import json, sys
+assert sys.version_info >= (3, 8), "Python 3.8 or later is required"
 with open(sys.argv[1], encoding="utf-8") as f:
     pin = json.load(f)
 assert pin == {

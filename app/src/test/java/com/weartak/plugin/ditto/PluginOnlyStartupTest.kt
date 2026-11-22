@@ -26,6 +26,11 @@ import com.weartak.plugin.sdk.point.v1.IPointHostV1
 import com.weartak.plugin.sdk.point.v1.PointContractV1
 import com.weartak.plugin.sdk.point.v1.IPointEndpointV1
 import com.weartak.plugin.sdk.point.v1.PointOperationV1
+import com.weartak.plugin.sdk.routestatus.RouteConnectionState
+import com.weartak.plugin.sdk.routestatus.RouteStatusContract
+import com.weartak.plugin.sdk.routestatus.RouteStatusResultCode
+import com.weartak.plugin.sdk.routestatus.aidl.IPluginRouteStatusControlV1
+import com.weartak.plugin.sdk.routestatus.model.PluginRouteStatusParcel
 import com.weartak.plugin.sdk.transport.TransportContract
 import com.weartak.plugin.sdk.transport.TransportPayloadKind
 import com.weartak.plugin.sdk.transport.TransportResultCode
@@ -35,6 +40,7 @@ import com.weartak.plugin.sdk.transport.model.*
 import java.io.ByteArrayOutputStream
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.LinkedBlockingQueue
@@ -102,6 +108,21 @@ class PluginOnlyStartupTest {
         }
     }
 
+    private class QueuedExecutor : AbstractExecutorService() {
+        private val tasks = ArrayDeque<Runnable>()
+        private var stopped = false
+        override fun execute(command: Runnable) { check(!stopped); tasks.addLast(command) }
+        fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
+        override fun shutdown() { stopped = true }
+        override fun shutdownNow(): MutableList<Runnable> {
+            stopped = true
+            return tasks.toMutableList().also { tasks.clear() }
+        }
+        override fun isShutdown() = stopped
+        override fun isTerminated() = stopped && tasks.isEmpty()
+        override fun awaitTermination(timeout: Long, unit: TimeUnit) = isTerminated
+    }
+
     private class Control : IWearTakPluginControl.Stub() {
         var reads = 0
         override fun getDeviceStatus(): DeviceStatusParcel {
@@ -154,12 +175,41 @@ class PluginOnlyStartupTest {
         putBinder(PointContractV1.EXTRA_CONTROL, pointHost)
     }
 
-    private fun testPdl() : String {
-        val json = """{"v":2,"it":"SK","a":"synthetic-app","s":"synthetic-key","t":"synthetic-token","e":4102444800000}"""
+    private fun testPdl(key: String = "synthetic-key") : String {
+        val json = """{"v":2,"it":"SK","a":"synthetic-app","s":"$key","t":"synthetic-token","e":4102444800000}"""
         val bytes = ByteArrayOutputStream()
         DeflaterOutputStream(bytes).use { it.write(json.toByteArray()) }
         return Base64.getUrlEncoder().encodeToString(bytes.toByteArray())
     }
+
+    private class Storage : GroupBlobStore {
+        var bytes: ByteArray? = null
+        override fun read(): ByteArray? = bytes?.copyOf()
+        override fun write(bytes: ByteArray) { this.bytes = bytes.copyOf() }
+    }
+
+    private class RouteStatusControl : IPluginRouteStatusControlV1.Stub() {
+        val reports = mutableListOf<PluginRouteStatusParcel>()
+        val removals = mutableListOf<String>()
+        override fun getContractVersion() = RouteStatusContract.CONTRACT_VERSION
+        override fun reportRouteStatus(status: PluginRouteStatusParcel): Int {
+            reports += status
+            return RouteStatusResultCode.OK
+        }
+        override fun removeRoute(routeId: String): Int {
+            removals += routeId
+            return RouteStatusResultCode.OK
+        }
+        override fun clearRoutes() = RouteStatusResultCode.OK
+    }
+
+    private fun routeStatusInit(control: RouteStatusControl) =
+        PluginInitParcel("host", 123, BuildConfig.APPLICATION_ID).copy(
+            hostExtras = Bundle().apply {
+                putBoolean(RouteStatusContract.EXTRA_CAPABILITY, true)
+                putBinder(RouteStatusContract.EXTRA_CONTROL, control)
+            },
+        )
 
     private fun pluginOnlyStartup(
         enabled: () -> Boolean,
@@ -169,8 +219,11 @@ class PluginOnlyStartupTest {
         executor: java.util.concurrent.ExecutorService = Executors.newSingleThreadExecutor(),
         readTimeoutMillis: Long = 5_000,
         communityIdentity: () -> String = ::testPdl,
+        prepareStart: () -> Unit = {},
+        processGate: PluginOnlyRuntimeGate = PluginOnlyRuntimeGate(),
     ) = PluginOnlyStartup(
-        enabled, trusted, recovery, startEngine, executor, readTimeoutMillis, communityIdentity,
+        enabled, trusted, recovery, startEngine, executor, readTimeoutMillis, communityIdentity, prepareStart,
+        processGate,
     )
 
     @Test
@@ -293,6 +346,111 @@ class PluginOnlyStartupTest {
         } finally {
             startup.close()
             executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `same binding restart reloads custom identity saved after first start`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val community = testPdl("community")
+        val custom = testPdl("custom")
+        val storage = Storage()
+        val store = PdlMigrationStore(storage, SecretKeySpec(ByteArray(32) { 7 }, "AES"))
+        val settings = PdlOwnedSettings.local({ store }, { community })
+        val selection = PluginOnlyIdentitySelection(
+            community,
+            { storage.read() != null },
+            { store.selectedIdentity() },
+        )
+        val usedIdentities = mutableListOf<String>()
+        val startup = pluginOnlyStartup(
+            selection::isConfigured,
+            { _, _ -> true },
+            FakeRecoveryFence(),
+            { _, _, admit, _ ->
+                admit { }
+                engine()
+            },
+            executor,
+            communityIdentity = {
+                checkNotNull(selection.selectedIdentity()).also(usedIdentities::add)
+            },
+            prepareStart = selection::refresh,
+        )
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf(community), usedIdentities)
+
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
+
+            store.initializeStandalone(community)
+            settings.saveCustom(custom)
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf(community, custom), usedIdentities)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `route status follows local lifecycle and fences replaced status binding`() {
+        val startupExecutor = Executors.newSingleThreadExecutor()
+        val routeExecutor = QueuedExecutor()
+        val routeStatus = DittoRouteStatus(routeExecutor)
+        val oldControl = RouteStatusControl()
+        val currentControl = RouteStatusControl()
+        val startup = pluginOnlyStartup(
+            { true },
+            { _, _ -> true },
+            FakeRecoveryFence(),
+            { _, _, admit, _ ->
+                admit { }
+                engine(proven = true)
+            },
+            startupExecutor,
+        )
+        startup.setStateListener(routeStatus::update)
+        try {
+            routeStatus.initialize(routeStatusInit(oldControl), startup.state())
+            startup.initialize(123, "host", extras(Identity()), Control())
+            routeExecutor.runAll()
+            assertEquals(RouteConnectionState.DISCONNECTED, oldControl.reports.single().state)
+
+            startup.start()
+            routeStatus.initialize(routeStatusInit(currentControl), startup.state())
+            routeExecutor.runAll()
+            assertEquals(1, oldControl.reports.size)
+            assertEquals(RouteConnectionState.CONNECTING, currentControl.reports.last().state)
+
+            startupExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            routeExecutor.runAll()
+            assertEquals(RouteConnectionState.CONNECTED, currentControl.reports.last().state)
+            assertEquals(
+                "Routes ready locally; peer delivery not confirmed",
+                currentControl.reports.last().statusText,
+            )
+
+            startup.stop()
+            routeExecutor.runAll()
+            assertEquals(RouteConnectionState.ERROR, currentControl.reports.last().state)
+            assertEquals("Runtime state uncertain", currentControl.reports.last().statusText)
+
+            startupExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            routeExecutor.runAll()
+            assertEquals(RouteConnectionState.DISCONNECTED, currentControl.reports.last().state)
+            assertEquals("Runtime unavailable", currentControl.reports.last().statusText)
+        } finally {
+            startup.close()
+            routeStatus.close()
+            startupExecutor.awaitTermination(5, TimeUnit.SECONDS)
+            assertTrue(routeExecutor.isTerminated)
         }
     }
 
@@ -462,6 +620,72 @@ class PluginOnlyStartupTest {
         } finally {
             startup.close()
             executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `new startup instance waits for prior binder cleanup before transport registration`() {
+        val gate = PluginOnlyRuntimeGate()
+        val oldExecutor = Executors.newSingleThreadExecutor()
+        val newExecutor = Executors.newSingleThreadExecutor()
+        val oldCloseEntered = CountDownLatch(1)
+        val allowOldClose = CountDownLatch(1)
+        val oldCloseFinished = CountDownLatch(1)
+        val newTransportRegistered = CountDownLatch(1)
+        val oldStartup = pluginOnlyStartup(
+            { true },
+            { _, _ -> true },
+            FakeRecoveryFence(),
+            { _, _, admit, _ ->
+                admit {}
+                engine(close = {
+                    oldCloseEntered.countDown()
+                    check(allowOldClose.await(5, TimeUnit.SECONDS))
+                    oldCloseFinished.countDown()
+                })
+            },
+            oldExecutor,
+            processGate = gate,
+        )
+        val newTransport = Transport().apply {
+            beforeRegisterReturns = {
+                newTransportRegistered.countDown()
+            }
+        }
+        val newStartup = pluginOnlyStartup(
+            { true },
+            { _, _ -> true },
+            FakeRecoveryFence(),
+            { _, _, admit, _ ->
+                admit {}
+                engine()
+            },
+            newExecutor,
+            processGate = gate,
+        )
+        try {
+            oldStartup.initialize(123, "host", extras(Identity()), Control())
+            oldStartup.start()
+            oldExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            oldStartup.close()
+            assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+
+            newStartup.initialize(123, "host", extras(Identity(), transport = newTransport), Control())
+            newStartup.start()
+            assertFalse(newTransportRegistered.await(200, TimeUnit.MILLISECONDS))
+
+            allowOldClose.countDown()
+            assertTrue(newTransportRegistered.await(5, TimeUnit.SECONDS))
+            assertTrue(oldCloseFinished.await(5, TimeUnit.SECONDS))
+            newExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, newStartup.state())
+        } finally {
+            allowOldClose.countDown()
+            oldStartup.close()
+            newStartup.close()
+            oldExecutor.awaitTermination(5, TimeUnit.SECONDS)
+            newExecutor.awaitTermination(5, TimeUnit.SECONDS)
         }
     }
 

@@ -325,6 +325,20 @@ class DittoPluginServiceTest {
             val meshToggle = switches(activity.findViewById(android.R.id.content)).single()
             assertEquals(activity.getString(R.string.mesh_permission_opt_in), meshToggle.text)
             assertFalse(meshToggle.isChecked)
+            val permissionMessages = listOf(
+                R.string.mesh_permission_inactive,
+                R.string.mesh_permission_missing,
+                R.string.mesh_permission_ready_inactive,
+                R.string.mesh_permission_opted_out,
+                R.string.mesh_permission_request_error,
+            ).map(activity::getString)
+            assertTrue(permissionMessages.all {
+                it.contains("host", ignoreCase = true) ||
+                    it.contains("does not report runtime state", ignoreCase = true) ||
+                    it.contains("does not stop Ditto", ignoreCase = true)
+            })
+            assertTrue(permissionMessages.none { it.contains("sync is inactive", ignoreCase = true) })
+            assertTrue(activity.getString(R.string.group_inactive_notice).contains("Other routes are not private"))
             val saved = Bundle()
             controller.saveInstanceState(saved)
             assertEquals("Lake", saved.getString("pendingImportName"))

@@ -20,6 +20,7 @@ import com.weartak.plugin.sdk.transport.aidl.IPluginTransportHostV1
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 
 internal interface PluginOnlyEngine : AutoCloseable {
     fun publish(xml: String, valid: () -> Boolean)
@@ -35,6 +36,65 @@ internal interface PluginOnlyEngine : AutoCloseable {
     fun shutdownProven(): Boolean = false
 }
 
+internal class PluginOnlyIdentitySelection(
+    private val defaultIdentity: String,
+    private val hasStoredSettings: () -> Boolean,
+    private val storedIdentity: () -> String?,
+) {
+    @Volatile private var selected: String? = null
+
+    fun refresh() {
+        selected = if (hasStoredSettings()) {
+            storedIdentity()
+        } else {
+            defaultIdentity.takeIf(String::isNotBlank)
+        }
+    }
+
+    fun isConfigured(): Boolean = !selected.isNullOrBlank()
+
+    fun selectedIdentity(): String? = selected
+}
+
+internal class PluginOnlyRuntimeGate {
+    private val monitor = java.lang.Object()
+    private var owner: Any? = null
+    private var uncertain = false
+
+    fun acquire(requester: Any, timeoutMillis: Long): Boolean {
+        require(timeoutMillis > 0)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        synchronized(monitor) {
+            while (true) {
+                if (uncertain) return false
+                if (owner === requester) return true
+                if (owner == null) {
+                    owner = requester
+                    return true
+                }
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) return false
+                try {
+                    monitor.wait(maxOf(1L, TimeUnit.NANOSECONDS.toMillis(remaining)))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+        }
+    }
+
+    fun release(requester: Any, provenStopped: Boolean) = synchronized(monitor) {
+        if (owner !== requester) return@synchronized
+        if (provenStopped) owner = null else uncertain = true
+        monitor.notifyAll()
+    }
+
+    companion object {
+        val PROCESS = PluginOnlyRuntimeGate()
+    }
+}
+
 internal class PluginOnlyStartup(
     private val enabled: () -> Boolean,
     private val trusted: (Int, String) -> Boolean,
@@ -45,8 +105,11 @@ internal class PluginOnlyStartup(
     },
     private val readTimeoutMillis: Long = 5_000,
     private val communityIdentity: () -> String = { "" },
+    private val prepareStart: () -> Unit = {},
+    private val processGate: PluginOnlyRuntimeGate = PluginOnlyRuntimeGate.PROCESS,
 ) {
     internal enum class State { UNAVAILABLE, STARTING, STARTED, UNCERTAIN }
+    private class ProcessGateUnavailable : IllegalStateException()
 
     private val lock = Any()
     private var connection: Connection? = null
@@ -61,7 +124,13 @@ internal class PluginOnlyStartup(
     private var engine: PluginOnlyEngine? = null
     private var transport: PluginOnlyPliTransport? = null
     private var pointSession: PluginOnlyPointSession? = null
+    private var stateListener: ((State) -> Unit)? = null
     private var state = State.UNAVAILABLE
+        set(value) {
+            if (field == value) return
+            field = value
+            stateListener?.invoke(value)
+        }
 
     private class Connection(
         val uid: Int,
@@ -85,6 +154,11 @@ internal class PluginOnlyStartup(
     )
 
     internal fun state(): State = synchronized(lock) { state }
+    internal fun setStateListener(listener: ((State) -> Unit)?) = synchronized(lock) {
+        stateListener = listener
+        listener?.invoke(state)
+    }
+
     fun initialize(uid: Int, packageName: String, extras: Bundle, control: IWearTakPluginControl?) {
         invalidate()
         if (!trusted(uid, packageName) ||
@@ -125,14 +199,29 @@ internal class PluginOnlyStartup(
     }
 
     fun start() {
-        val (selected, generation) = synchronized(lock) {
-            if (!enabled() || closed) return
-            val current = connection ?: return
+        val shouldPrepare = synchronized(lock) {
+            if (closed || connection == null) {
+                false
+            } else if (cleanupInProgress || startupRunning) {
+                startRequested = true
+                false
+            } else if (attempted) {
+                false
+            } else {
+                true
+            }
+        }
+        if (!shouldPrepare) return
+        prepareStart()
+
+        val attempt = synchronized(lock) {
+            if (!enabled() || closed) return@synchronized null
+            val current = connection ?: return@synchronized null
             if (cleanupInProgress || startupRunning) {
                 startRequested = true
-                return
+                return@synchronized null
             }
-            if (attempted) return
+            if (attempted) return@synchronized null
             attempted = true
             startupRunning = true
             accepting = true
@@ -140,6 +229,7 @@ internal class PluginOnlyStartup(
             state = State.STARTING
             Generation().also { activeGeneration = it }.let { current to it }
         }
+        val (selected, generation) = attempt ?: return
         try {
             executor.execute {
                 var pending: PluginOnlyEngine? = null
@@ -155,9 +245,19 @@ internal class PluginOnlyStartup(
                     checkValid(selected)
                     val admit: (() -> Unit) -> Unit = { operation ->
                         check(trusted(selected.uid, selected.packageName)) { "Plugin-only host no longer trusted" }
-                        synchronized(lock) {
-                            check(current(selected)) { "Plugin-only connection unavailable" }
-                            nativeAdmitted = true
+                        if (!processGate.acquire(this, readTimeoutMillis)) {
+                            throw ProcessGateUnavailable()
+                        }
+                        try {
+                            synchronized(lock) {
+                                check(current(selected)) { "Plugin-only connection unavailable" }
+                                nativeAdmitted = true
+                            }
+                        } catch (error: Exception) {
+                            if (!synchronized(lock) { nativeAdmitted }) {
+                                processGate.release(this, provenStopped = true)
+                            }
+                            throw error
                         }
                         operation()
                     }
@@ -237,7 +337,8 @@ internal class PluginOnlyStartup(
                     val stopped = synchronized(lock) {
                         connection === selected && !accepting && !closed
                     }
-                    if (!stopped) invalidate(selected.death, generation)
+                    val processGateUnavailable = error.isProcessGateUnavailable()
+                    if (!stopped && !processGateUnavailable) invalidate(selected.death, generation)
                     try {
                         if (pending != null) {
                             synchronized(lock) { cleanupInProgress = true }
@@ -248,7 +349,11 @@ internal class PluginOnlyStartup(
                         error.addSuppressed(closeError)
                     }
                     synchronized(lock) {
-                        state = if (nativeAdmitted) State.UNCERTAIN else State.UNAVAILABLE
+                        state = if (nativeAdmitted || processGateUnavailable) {
+                            State.UNCERTAIN
+                        } else {
+                            State.UNAVAILABLE
+                        }
                     }
                     Log.w(TAG, "Plugin-only startup unavailable")
                 } finally {
@@ -274,6 +379,15 @@ internal class PluginOnlyStartup(
             }
             Log.w(TAG, "Plugin-only startup could not be scheduled")
         }
+    }
+
+    private fun Throwable.isProcessGateUnavailable(): Boolean {
+        var current: Throwable? = this
+        while (current != null) {
+            if (current is ProcessGateUnavailable) return true
+            current = current.cause
+        }
+        return false
     }
 
     private fun finishStartup() {
@@ -355,6 +469,7 @@ internal class PluginOnlyStartup(
                 }
             } catch (_: RejectedExecutionException) {
                 synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
+                processGate.release(this, provenStopped = false)
                 Log.w(TAG, "Plugin-only cleanup could not be scheduled")
             }
         }
@@ -391,6 +506,7 @@ internal class PluginOnlyStartup(
             }
             startRequested && proven && !startupRunning && !closed && connection != null
         }
+        processGate.release(this, proven)
         if (restart) start()
     }
 
@@ -420,6 +536,7 @@ internal class PluginOnlyStartup(
                 }
             } catch (_: RejectedExecutionException) {
                 synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
+                processGate.release(this, provenStopped = false)
                 Log.w(TAG, "Plugin-only local shutdown could not be scheduled")
             }
         }
@@ -451,18 +568,18 @@ internal class PluginOnlyStartup(
                     it.initializeStandalone(BuildConfig.DITTO_COMMUNITY_IDENTITY)
                 }
             }
-            val hasStoredSettings by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-                PdlMigrationStore.hasAppState(
-                    context,
-                    verifyMissingState = BuildConfig.DITTO_COMMUNITY_IDENTITY.isNotBlank(),
-                )
-            }
-            val selectedIdentity = {
-                if (hasStoredSettings) settings.selectedIdentity()
-                else BuildConfig.DITTO_COMMUNITY_IDENTITY.takeIf(String::isNotBlank)
-            }
+            val identitySelection = PluginOnlyIdentitySelection(
+                BuildConfig.DITTO_COMMUNITY_IDENTITY,
+                {
+                    PdlMigrationStore.hasAppState(
+                        context,
+                        verifyMissingState = BuildConfig.DITTO_COMMUNITY_IDENTITY.isNotBlank(),
+                    )
+                },
+                { settings.selectedIdentity() },
+            )
             return PluginOnlyStartup(
-                { !selectedIdentity().isNullOrBlank() },
+                identitySelection::isConfigured,
                 trust::matches, null, { provisioning, uid, admit, failed ->
                 val calls = BoundedSdkCalls(5_000)
                 var engine: DittoPluginEngine? = null
@@ -548,7 +665,12 @@ internal class PluginOnlyStartup(
                     throw error
                 }
 
-            }, communityIdentity = { checkNotNull(selectedIdentity()) { "Selected PDL unavailable" } })
+            },
+                communityIdentity = {
+                    checkNotNull(identitySelection.selectedIdentity()) { "Selected PDL unavailable" }
+                },
+                prepareStart = identitySelection::refresh,
+            )
         }
     }
 }

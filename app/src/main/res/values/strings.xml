@@ -32,11 +32,11 @@
     <string name="group_local_only">Group selection saved locally. No private mesh is configured.</string>
     <string name="plugin_description">WearTAK Ditto transport; runtime follows authenticated host lifecycle.</string>
     <string name="mesh_permission_opt_in">Request Ditto mesh permissions</string>
-    <string name="mesh_permission_inactive">Mesh is off. No permission prompt or sync active.</string>
-    <string name="mesh_permission_missing">Required mesh permissions are missing. No sync is active.</string>
-    <string name="mesh_permission_ready_inactive">Permissions granted. Sync remains inactive.</string>
-    <string name="mesh_permission_opted_out">Permission opt-in off. Android grants remain; sync is inactive.</string>
-    <string name="mesh_permission_request_error">Could not request mesh permissions. Sync remains inactive.</string>
+    <string name="mesh_permission_inactive">Permission request opt-in is off. Android grants may remain; runtime is host-managed.</string>
+    <string name="mesh_permission_missing">Required permissions are missing. This screen does not report runtime state.</string>
+    <string name="mesh_permission_ready_inactive">Permissions granted. This does not start or stop Ditto; runtime is host-managed.</string>
+    <string name="mesh_permission_opted_out">Permission request opt-in off. Android grants remain; this does not stop Ditto.</string>
+    <string name="mesh_permission_request_error">Could not request mesh permissions. Runtime is host-managed.</string>
     <string name="group_name_hint">Group name</string>
     <string name="group_create">Create and select</string>
     <string name="group_import">Import invitation</string>

@@ -56,6 +56,10 @@ internal class DittoPluginBinder(
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
 
+    init {
+        pluginOnly.setStateListener(routeStatus::update)
+    }
+
     private data class Host(val uid: Int, val packageName: String)
 
     override fun getPluginInfo() = bootstrapRead {
@@ -129,7 +133,7 @@ internal class DittoPluginBinder(
             Log.w(TAG, "Plugin initialization rejected: ${transition.reason}")
         } else {
             host = proposed
-            routeStatus.initialize(init)
+            routeStatus.initialize(init, pluginOnly.state())
             if (acceptsProfile) pliProfile?.initialize(init.hostExtras) else pliProfile?.clear()
             pluginOnly.initialize(uid, init.hostPackageName, init.hostExtras, control)
         }
