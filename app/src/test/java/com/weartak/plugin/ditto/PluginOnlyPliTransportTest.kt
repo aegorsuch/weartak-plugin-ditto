@@ -13,6 +13,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.junit.After
 import org.junit.Assert.*
@@ -27,7 +28,9 @@ class PluginOnlyPliTransportTest {
         lateinit var callback: IPluginTransportCallbackV1
         lateinit var capabilities: TransportCapabilitiesParcel
         val deliveries = LinkedBlockingQueue<TransportDeliveryParcel>()
+        val received = LinkedBlockingQueue<Triple<String?, String?, TransportMessageParcel?>>()
         var failReport = false
+        var unregisterCalls = 0
         var unregister: () -> TransportResultParcel = { TransportResultParcel(TransportResultCode.ACCEPTED) }
         var beforeRegisterReturns: (IPluginTransportCallbackV1) -> Unit = {}
         override fun getHostCapabilities() = TransportCapabilitiesParcel()
@@ -37,9 +40,14 @@ class PluginOnlyPliTransportTest {
             beforeRegisterReturns(callback)
             return TransportResultParcel(TransportResultCode.ACCEPTED, "session", null)
         }
-        override fun unregisterTransport(sessionId: String?) = unregister()
-        override fun receiveMessage(sessionId: String?, channelId: String?, message: TransportMessageParcel?) =
-            TransportResultParcel(TransportResultCode.ACCEPTED)
+        override fun unregisterTransport(sessionId: String?): TransportResultParcel {
+            unregisterCalls++
+            return unregister()
+        }
+        override fun receiveMessage(sessionId: String?, channelId: String?, message: TransportMessageParcel?): TransportResultParcel {
+            received.add(Triple(sessionId, channelId, message))
+            return TransportResultParcel(TransportResultCode.ACCEPTED, sessionId, null)
+        }
         override fun reportDelivery(sessionId: String?, delivery: TransportDeliveryParcel): TransportResultParcel {
             if (failReport) throw RemoteException("synthetic failure")
             deliveries.add(delivery)
@@ -69,6 +77,8 @@ class PluginOnlyPliTransportTest {
         try {
             transport.register()
             assertEquals(listOf(PluginOnlyPliTransport.CHANNEL), host.capabilities.channelIds)
+            assertEquals(listOf(TransportPayloadKind.COT_XML_UTF8), host.capabilities.inboundPayloadKinds)
+            assertEquals(listOf(TransportPayloadKind.COT_XML_UTF8), host.capabilities.outboundPayloadKinds)
             assertFalse(host.capabilities.deviceReceipts)
             assertFalse(host.capabilities.recipientReceipts)
             ShadowBinder.setCallingUid(123)
@@ -80,6 +90,31 @@ class PluginOnlyPliTransportTest {
             assertEquals("one", delivery.messageId)
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(TransportResultCode.DUPLICATE, host.callback.sendMessage(request()).code)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `plugin CoT egress uses exact transport session and sender metadata`() {
+        val host = Host()
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true }, { _, _ -> fail("Unexpected host-to-plugin publish") }, {},
+        )
+        try {
+            val sessionId = transport.register()
+            val xml = "<event uid='marker-1'/>"
+            transport.sendCot(xml, "watch-owner", "Host Parent", "marker-1", 1_700_000_000_000L) { true }
+
+            val (receivedSession, channel, message) = host.received.poll(5, TimeUnit.SECONDS)!!
+            assertEquals(sessionId, receivedSession)
+            assertEquals(PluginOnlyPliTransport.CHANNEL, channel)
+            assertEquals(TransportPayloadKind.COT_XML_UTF8, message?.payloadKind)
+            assertEquals(xml, message?.payload?.toString(Charsets.UTF_8))
+            assertEquals("watch-owner", message?.senderUid)
+            assertEquals("Host Parent", message?.senderCallsign)
+            assertEquals("marker-1", message?.externalId)
+            assertEquals(1_700_000_000_000L, message?.sentAtEpochMillis)
         } finally {
             transport.close()
         }
@@ -131,6 +166,43 @@ class PluginOnlyPliTransportTest {
     }
 
     @Test
+    fun `retiring queued transport work is harmless and does not report failure`() {
+        val host = Host()
+        val executor = Executors.newSingleThreadExecutor()
+        val executorEntered = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        executor.execute {
+            executorEntered.countDown()
+            check(releaseExecutor.await(5, TimeUnit.SECONDS))
+        }
+        assertTrue(executorEntered.await(5, TimeUnit.SECONDS))
+        val published = AtomicInteger()
+        val failures = AtomicInteger()
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true },
+            { _, _ -> published.incrementAndGet() },
+            { failures.incrementAndGet() },
+            executor,
+            now = { 1_000 },
+        )
+        try {
+            transport.register()
+            ShadowBinder.setCallingUid(123)
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request()).code)
+            transport.close()
+            releaseExecutor.countDown()
+
+            assertTrue(transport.awaitSessionClosed(5_000))
+            assertEquals(0, published.get())
+            assertEquals(0, failures.get())
+            assertNull(host.deliveries.poll())
+        } finally {
+            releaseExecutor.countDown()
+            transport.close()
+        }
+    }
+
+    @Test
     fun `unknown delivery report fails closed`() {
         val host = Host().apply { failReport = true }
         val failed = CountDownLatch(1)
@@ -139,6 +211,27 @@ class PluginOnlyPliTransportTest {
             transport.register()
             ShadowBinder.setCallingUid(123)
             assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request()).code)
+            assertTrue(failed.await(5, TimeUnit.SECONDS))
+            assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request("two")).code)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `handler failure reports failed stage before fencing session`() {
+        val host = Host()
+        val failed = CountDownLatch(1)
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true },
+            { _, _ -> throw IllegalStateException("synthetic handler failure") },
+            { failed.countDown() }, now = { 1_000 },
+        )
+        try {
+            transport.register()
+            ShadowBinder.setCallingUid(123)
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request()).code)
+            assertEquals(TransportDeliveryStage.FAILED, host.deliveries.poll(5, TimeUnit.SECONDS)?.stage)
             assertTrue(failed.await(5, TimeUnit.SECONDS))
             assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request("two")).code)
         } finally {
@@ -186,6 +279,7 @@ class PluginOnlyPliTransportTest {
         try {
             assertThrows(IllegalStateException::class.java) { transport.register() }
             assertTrue(failed.await(5, TimeUnit.SECONDS))
+            assertEquals(1, host.unregisterCalls)
             ShadowBinder.setCallingUid(123)
             assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request()).code)
         } finally {
@@ -219,7 +313,7 @@ class PluginOnlyPliTransportTest {
     }
 
     @Test
-    fun `queued request expiring before execution fails closed without publish`() {
+    fun `queued request expiring before execution reports failure without publish`() {
         val host = Host()
         val blocked = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -237,7 +331,7 @@ class PluginOnlyPliTransportTest {
             clock.set(2_000)
             release.countDown()
             assertTrue(failed.await(5, TimeUnit.SECONDS))
-            assertNull(host.deliveries.poll())
+            assertEquals(TransportDeliveryStage.FAILED, host.deliveries.poll(5, TimeUnit.SECONDS)?.stage)
             assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request("two", 3_000)).code)
         } finally {
             release.countDown()
@@ -262,7 +356,7 @@ class PluginOnlyPliTransportTest {
             assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request()).code)
             assertTrue(failed.await(5, TimeUnit.SECONDS))
             assertNull(written.poll())
-            assertNull(host.deliveries.poll())
+            assertEquals(TransportDeliveryStage.FAILED, host.deliveries.poll(5, TimeUnit.SECONDS)?.stage)
         } finally {
             transport.close()
         }

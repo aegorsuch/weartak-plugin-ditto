@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.aitech.weartak_civ.dev" />
+    </queries>
+    <application android:allowBackup="false" android:label="Synthetic Ditto test fixture">
+        <service android:name="com.weartak.plugin.ditto.fixture.PluginFixtureService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.weartak.plugin.ditto.fixture.PLUGIN" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

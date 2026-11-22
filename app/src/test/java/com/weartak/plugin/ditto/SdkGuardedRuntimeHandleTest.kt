@@ -29,6 +29,36 @@ class SdkGuardedRuntimeHandleTest {
     @After fun resetCaller() = ShadowBinder.reset()
 
     @Test
+    fun `SDK executor drain rejects uncertain late completion`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = BoundedSdkCalls(100)
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                calls.invoke {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertFalse(calls.awaitClosed())
+            release.countDown()
+            assertFalse(calls.awaitClosed())
+        } finally {
+            release.countDown()
+            calls.shutdown()
+        }
+    }
+
+    @Test
+    fun `SDK executor drain confirms completed operations`() {
+        val calls = BoundedSdkCalls(1_000)
+        calls.invoke { Unit }
+        calls.shutdown()
+        assertTrue(calls.awaitClosed())
+    }
+
+    @Test
     fun `SDK calls without native evidence never prove ready or worker shutdown`() {
         val calls = mutableListOf<String>()
         val fake = object : DittoRuntimeHandle {

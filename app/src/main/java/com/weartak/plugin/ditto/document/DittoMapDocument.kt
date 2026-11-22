@@ -38,7 +38,12 @@ internal object DittoMapDocument {
         val how = input.how.orEmpty().let {
             if (input.collection == Collection.ALERT && it.isEmpty()) "m-g" else it
         }
-        val textFields = listOf(input.uid, input.authorUid, input.authorCallsign, input.peerKey, how, access) +
+        require(input.authorCallsign.length <= 512 && input.authorCallsign.none(Char::isISOControl) &&
+            !DittoCotXml.containsSensitiveEnrollmentText(input.authorCallsign) &&
+            (input.collection == Collection.MAPITEM || input.authorCallsign.isNotBlank())) {
+            "Invalid map document author callsign"
+        }
+        val textFields = listOf(input.uid, input.authorUid, input.peerKey, how, access) +
             if (input.collection == Collection.MAPITEM) listOf(callsign) else emptyList()
         textFields
             .forEach {

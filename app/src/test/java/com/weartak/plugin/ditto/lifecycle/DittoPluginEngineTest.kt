@@ -15,9 +15,13 @@ import com.weartak.plugin.ditto.SdkGuardedRuntimeFactory
 import com.weartak.plugin.ditto.TrackerDittoOwnership
 import com.weartak.plugin.ditto.TrackerOwnershipRuntime
 import com.weartak.plugin.ditto.document.DittoPliTransport
+import com.weartak.plugin.ditto.document.DittoPointLedger
+import com.weartak.plugin.ditto.document.DittoPointWriter
 import com.weartak.plugin.ditto.document.DittoTrackWriter
+import com.weartak.plugin.ditto.document.PointAccessGate
 import com.weartak.plugin.ditto.document.TrackWriteReceipt
 import com.weartak.plugin.ditto.group.GroupBlobStore
+import com.weartak.plugin.ditto.group.COMMUNITY
 import com.weartak.plugin.ditto.group.PrivateGroups
 import java.io.ByteArrayOutputStream
 import java.util.Base64
@@ -35,7 +39,11 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.shadows.ShadowBinder
+import org.robolectric.shadows.ShadowNetworkCapabilities
+import android.net.Network
+import android.net.NetworkCapabilities
 
 @RunWith(RobolectricTestRunner::class)
 class DittoPluginEngineTest {
@@ -72,6 +80,75 @@ class DittoPluginEngineTest {
         "<detail><contact callsign='WATCH'/><uid Droid='watch'/><track speed='0.0'/>" +
         "<weartak_location timeMillis='1700000000000'/></detail></event>"
     private val metadata = DittoPliTransport.Metadata("peer", "4.14.7", "Twatch")
+
+    @Test
+    fun `cutover local readiness requires configured engine active sync healthy monitor and live admission`() {
+        var active = false
+        var valid = true
+        var failMonitor = false
+        var observations = 0
+        val runtime = object : DittoRuntimeHandle {
+            override fun startSync() = Unit
+            override fun isSyncActive(): Boolean { observations++; return active }
+            override fun stopSync() = Unit
+            override fun close() = Unit
+        }
+        val groups = PrivateGroups.open(MemoryBlob(), SecretKeySpec(ByteArray(32) { 1 }, "AES"))
+        var config = DittoTransportConfig::class.java.getConstructor().newInstance()
+        val engine = DittoPluginEngine(
+            runtime, { config }, { config = it }, {},
+            DittoTrackWriter(groups) { error("no native writes") }, { metadata },
+        )
+        val monitor = DittoNetworkMonitor(RuntimeEnvironment.getApplication()) { _, _ ->
+            check(!failMonitor) { "synthetic monitor failure" }
+        }
+        val adapter = SdkGuardedRuntimeHandle(engine, monitor = monitor,
+            nativeAdmission = { check(valid); it() }, cutoverReadiness = true)
+        try {
+            assertFalse(adapter.locallyReady())
+            assertEquals(0, observations)
+            engine.initializeTransport("watch")
+            assertFalse(adapter.start())
+            active = true
+            val secondMonitor = DittoNetworkMonitor(RuntimeEnvironment.getApplication()) { _, _ -> }
+            val second = SdkGuardedRuntimeHandle(engine, monitor = secondMonitor,
+                nativeAdmission = { check(valid); it() }, cutoverReadiness = true)
+            try {
+                assertTrue(second.start())
+            } finally {
+                assertTrue(second.close())
+            }
+            assertTrue(adapter.locallyReady())
+            active = false
+            assertFalse(adapter.locallyReady())
+            active = true
+            valid = false
+            assertThrows(IllegalStateException::class.java) { adapter.locallyReady() }
+            valid = true
+            failMonitor = true
+            val network = Network::class.java.getConstructor(Int::class.javaPrimitiveType).newInstance(71)
+            val caps = ShadowNetworkCapabilities.newInstance()
+            org.robolectric.Shadows.shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            monitor.onCapabilitiesChanged(network, caps)
+            assertFalse(adapter.locallyReady())
+        } finally {
+            assertTrue(adapter.close())
+        }
+    }
+
+    @Test
+    fun `private group never falls back to community subscriptions and switches revoke old scope`() {
+        val groups = PrivateGroups.open(MemoryBlob(), SecretKeySpec(ByteArray(32) { 1 }, "AES"))
+        groups.importMembership("private", ByteArray(16) { 2 }, ByteArray(32) { 3 })
+        val guard = DittoPluginEngine.communitySubscriptionGuard(groups) { true }
+        assertTrue(guard())
+        groups.select(groups.options().last().id)
+        assertFalse(guard())
+        assertThrows(IllegalStateException::class.java) { DittoPluginEngine.communitySubscriptionGuard(groups) { true } }
+        groups.select(COMMUNITY)
+        assertFalse(guard())
+        assertTrue(DittoPluginEngine.communitySubscriptionGuard(groups) { true }())
+    }
 
     private fun pdl(expiry: Long): String {
         val json = """{"v":2,"it":"SK","a":"synthetic-app","s":"synthetic-key","t":"synthetic-token","e":$expiry}"""
@@ -203,6 +280,71 @@ class DittoPluginEngineTest {
         engine.initializeTransport("watch")
         assertThrows(IllegalArgumentException::class.java) { engine.publish(xml) }
         assertFalse(submitted)
+    }
+
+    @Test
+    fun `host marker keeps parent callsign separate from point title`() {
+        val app = RuntimeEnvironment.getApplication()
+        val gate = PointAccessGate()
+        val ledger = DittoPointLedger(
+            app.getSharedPreferences(java.util.UUID.randomUUID().toString(), android.content.Context.MODE_PRIVATE),
+            gate,
+        )
+        val written = mutableListOf<Map<String, Any?>>()
+        val writer = DittoPointWriter(gate) { document ->
+            written.add(document)
+            val id = DittoDocumentId(document["_id"] as String)
+            TrackWriteReceipt(id, listOf(DittoWriteTransactionResult.Inserted(id, "mapitem")))
+        }
+        val groups = PrivateGroups.open(MemoryBlob(), SecretKeySpec(ByteArray(32) { 1 }, "AES"))
+        var config = DittoTransportConfig::class.java.getConstructor().newInstance()
+        val engine = DittoPluginEngine(
+            Runtime(), { config }, { config = it }, { },
+            DittoTrackWriter(groups) { error("Marker CoT must not publish as PLI") },
+            { metadata },
+        )
+        engine.configurePointEgress(ledger, writer, app.cacheDir)
+        engine.initializeTransport("watch")
+
+        fun marker(uid: String, title: String, time: String = "22:13:20Z") = """
+            <event version="2.0" uid="$uid" type="u-d-f" time="2023-11-14T$time"
+                start="2023-11-14T$time" stale="2023-11-14T22:14:30Z"
+                how="h-g-i-g-o" access="Undefined">
+              <point lat="38.0" lon="-77.0" hae="100.0" ce="5.0" le="7.0"/>
+              <detail>
+                <contact callsign="$title"/>
+                <link uid="watch" type="a-f-G-U-C" relation="p-p"/>
+                <remarks>marker</remarks>
+              </detail>
+            </event>
+        """.trimIndent()
+
+        engine.publishHostCot(marker("marker-1", "Point Name"), "watch", "Host Parent", { true })
+        engine.publishHostCot(marker("marker-2", "Second Point"), "watch", "", { true })
+        engine.publishHostCot(marker("marker-1", "Updated Point Name", "22:13:25Z"), "watch", "Host Parent", { true })
+        engine.publishHostCot(
+            "<event version='2.0' uid='clear-event' type='t-x-d-d' time='2023-11-14T22:13:30Z' " +
+                "start='2023-11-14T22:13:30Z' stale='2023-11-14T22:14:30Z' how='h-g-i-g-o' access='Undefined'>" +
+                "<point lat='38.0' lon='-77.0' hae='100.0' ce='5.0' le='7.0'/>" +
+                "<detail><link uid='marker-1' relation='none' type='none'/><__forcedelete/></detail></event>",
+            "watch",
+            "Host Parent",
+            { true },
+        )
+
+        assertEquals(4, written.size)
+        assertEquals("Host Parent", written[0]["authorCs"])
+        assertEquals("Host Parent", written[0]["e"])
+        assertEquals("Point Name", written[0]["c"])
+        assertEquals("", written[1]["authorCs"])
+        assertEquals("", written[1]["e"])
+        assertEquals("Second Point", written[1]["c"])
+        assertEquals("marker-1", written[2]["_id"])
+        assertEquals("Updated Point Name", written[2]["c"])
+        assertEquals("Host Parent", written[2]["authorCs"])
+        assertEquals("marker-1", written[3]["_id"])
+        assertEquals(true, written[3]["_r"])
+        assertEquals(true, (written[3][DittoPointLedger.METADATA] as Map<*, *>)["deleted"])
     }
 
     @Test

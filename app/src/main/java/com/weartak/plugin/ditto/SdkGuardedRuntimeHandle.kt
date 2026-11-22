@@ -10,6 +10,13 @@ import com.weartak.plugin.ditto.lifecycle.DittoPluginEngine
 import com.weartak.plugin.ditto.lifecycle.DittoSharedKeyProvisioning
 import com.weartak.plugin.ditto.lifecycle.configureDittoInstance
 import com.weartak.plugin.ditto.lifecycle.DittoNetworkMonitor
+import com.weartak.plugin.ditto.group.PrivateGroups
+import com.weartak.plugin.ditto.document.DittoPointWriter
+import com.weartak.plugin.ditto.lifecycle.DittoSdkRuntimeHandle
+
+internal interface OfflinePointHydrationHandle {
+    fun hydrateOffline(action: (DittoPointWriter) -> Boolean): Boolean
+}
 
 internal class SdkGuardedRuntimeFactory private constructor(
     private val create: (BoundedSdkCalls, PreparedRuntime) -> SdkGuardedRuntimeHandle,
@@ -31,6 +38,48 @@ internal class SdkGuardedRuntimeFactory private constructor(
     companion object {
         fun forEngine(create: () -> DittoPluginEngine): SdkGuardedRuntimeFactory =
             SdkGuardedRuntimeFactory({ calls, _ -> SdkGuardedRuntimeHandle(create(), calls) })
+
+        /** No native work runs until the returned factory is invoked by admitted cutover startup. */
+        fun forCutoverEngine(
+            context: Context,
+            uid: String,
+            valid: () -> Boolean,
+            nativeAdmission: ((() -> Unit) -> Unit),
+        ): (DittoSharedKeyProvisioning) -> GuardedRuntimeHandle = { provisioning ->
+            val calls = BoundedSdkCalls(SDK_CALL_TIMEOUT_MILLIS)
+            var monitor: DittoNetworkMonitor? = null
+            try {
+                val engine = configureDittoInstance(
+                    create = {
+                        check(valid()) { "Cutover session unavailable" }
+                        DittoPluginEngine.forSdk(context, provisioning, PrivateGroups.forApp(context))
+                    },
+                    configure = {
+                        check(valid()) { "Cutover session unavailable" }
+                        it.initializeTransport(uid)
+                        val aware = context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)
+                        lateinit var network: DittoNetworkMonitor
+                        network = DittoNetworkMonitor(context.applicationContext) { wifi, internet ->
+                            calls.invoke {
+                                if (!network.isClosed()) {
+                                    nativeAdmission {
+                                        check(valid()) { "Cutover session unavailable" }
+                                        if (!network.isClosed()) it.updateNetwork(aware, wifi, internet)
+                                    }
+                                }
+                            }
+                        }
+                        monitor = network
+                    },
+                    close = { it.runtime.close() },
+                )
+                SdkGuardedRuntimeHandle(engine, calls, monitor, nativeAdmission, cutoverReadiness = true)
+            } catch (error: Exception) {
+                monitor?.close()
+                calls.shutdown()
+                throw error
+            }
+        }
 
         fun forProvisionedEngine(
             context: Context,
@@ -69,20 +118,22 @@ internal class SdkGuardedRuntimeFactory private constructor(
     }
 }
 
-// SDK calls alone do not prove readiness or that native transport workers have stopped.
+// Local sync activity does not prove delivery or that native transport workers have stopped.
 internal class SdkGuardedRuntimeHandle(
     private val handle: DittoRuntimeHandle,
     private val calls: BoundedSdkCalls = BoundedSdkCalls(SDK_CALL_TIMEOUT_MILLIS),
     private val engine: DittoPluginEngine? = null,
     private val monitor: DittoNetworkMonitor? = null,
     private val nativeAdmission: ((() -> Unit) -> Unit)? = null,
-) : GuardedPliRuntimeHandle {
+    private val cutoverReadiness: Boolean = false,
+) : GuardedPliRuntimeHandle, OfflinePointHydrationHandle {
     constructor(
         engine: DittoPluginEngine,
         calls: BoundedSdkCalls = BoundedSdkCalls(SDK_CALL_TIMEOUT_MILLIS),
         monitor: DittoNetworkMonitor? = null,
         nativeAdmission: ((() -> Unit) -> Unit)? = null,
-    ) : this(engine.runtime, calls, engine, monitor, nativeAdmission)
+        cutoverReadiness: Boolean = false,
+    ) : this(engine.runtime, calls, engine, monitor, nativeAdmission, cutoverReadiness)
 
     override fun publishPli(xml: String, leaseValid: () -> Boolean): Boolean {
         val composed = engine ?: return false
@@ -94,8 +145,32 @@ internal class SdkGuardedRuntimeHandle(
         monitor?.start()
         calls.invoke { admit { handle.startSync() } }
         monitor?.requireHealthy()
-        Log.w(TAG, "SDK start returned without readiness proof")
-        return false
+        return locallyReady()
+    }
+
+    override fun locallyReady(): Boolean {
+        if (!cutoverReadiness || engine == null || monitor == null || nativeAdmission == null ||
+            !engine.transportInitialized()) return false
+        var active = false
+        calls.invoke { admit { active = handle.isSyncActive() } }
+        return active && monitor.isRunningHealthy()
+    }
+
+    override fun hydrateOffline(action: (DittoPointWriter) -> Boolean): Boolean {
+        check(cutoverReadiness && engine != null && nativeAdmission != null && engine.transportInitialized()) {
+            "Point hydration runtime unavailable"
+        }
+        val sdk = (handle as? DittoSdkRuntimeHandle)?.ditto
+            ?: throw IllegalStateException("Point hydration SDK unavailable")
+        var complete = false
+        calls.invoke {
+            admit {
+                check(!handle.isSyncActive()) { "Point hydration requires offline sync" }
+                complete = action(DittoPointWriter.forSdk(sdk))
+                check(!handle.isSyncActive()) { "Point hydration sync became active" }
+            }
+        }
+        return complete
     }
 
     override fun stopWorkersAndJoin(): Boolean {
@@ -108,12 +183,14 @@ internal class SdkGuardedRuntimeHandle(
     }
 
     override fun close(): Boolean {
-        return try {
+        try {
             withMonitorClosed { calls.invoke { handle.close() } }
-            true
         } finally {
             calls.shutdown()
         }
+        val monitorDrained = monitor?.awaitClosed() ?: true
+        val callsDrained = calls.awaitClosed()
+        return monitorDrained && callsDrained
     }
 
     private fun withMonitorClosed(operation: () -> Unit) {

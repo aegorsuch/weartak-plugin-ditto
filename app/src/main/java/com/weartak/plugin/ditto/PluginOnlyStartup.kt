@@ -11,10 +11,10 @@ import com.weartak.plugin.ditto.lifecycle.DittoCommunityProvisioning
 import com.weartak.plugin.ditto.lifecycle.DittoNetworkMonitor
 import com.weartak.plugin.ditto.lifecycle.DittoPluginEngine
 import com.weartak.plugin.ditto.lifecycle.DittoSharedKeyProvisioning
+import com.weartak.plugin.sdk.point.v1.IPointHostV1
+import com.weartak.plugin.sdk.point.v1.PointContractV1
 import com.weartak.plugin.sdk.DeviceStatusContract
 import com.weartak.plugin.sdk.aidl.IWearTakPluginControl
-import com.weartak.plugin.sdk.community.v1.CommunityIdentityContract
-import com.weartak.plugin.sdk.community.v1.ICommunityIdentityControlV1
 import com.weartak.plugin.sdk.transport.TransportContract
 import com.weartak.plugin.sdk.transport.aidl.IPluginTransportHostV1
 import java.util.concurrent.ExecutorService
@@ -23,17 +23,28 @@ import java.util.concurrent.RejectedExecutionException
 
 internal interface PluginOnlyEngine : AutoCloseable {
     fun publish(xml: String, valid: () -> Boolean)
+    fun publish(xml: String, senderUid: String?, senderCallsign: String?, valid: () -> Boolean) = publish(xml, valid)
+    fun startRoutes(
+        pointHost: IPointHostV1,
+        transport: PluginOnlyPliTransport,
+        sessionId: String,
+        ownerUid: String,
+        valid: () -> Boolean,
+        failed: () -> Unit,
+    ) = Unit
+    fun shutdownProven(): Boolean = false
 }
 
 internal class PluginOnlyStartup(
     private val enabled: () -> Boolean,
     private val trusted: (Int, String) -> Boolean,
-    private val recovery: RecoveryFence,
+    @Suppress("unused") private val recovery: RecoveryFence?,
     private val startEngine: (DittoSharedKeyProvisioning, String, ((() -> Unit) -> Unit), () -> Unit) -> PluginOnlyEngine,
     private val executor: ExecutorService = Executors.newSingleThreadExecutor {
         Thread(it, "ditto-plugin-only-start").apply { isDaemon = true }
     },
     private val readTimeoutMillis: Long = 5_000,
+    private val communityIdentity: () -> String = { "" },
 ) {
     internal enum class State { UNAVAILABLE, STARTING, STARTED, UNCERTAIN }
 
@@ -41,95 +52,106 @@ internal class PluginOnlyStartup(
     private var connection: Connection? = null
     private var closed = false
     private var attempted = false
+    private var startupRunning = false
+    private var cleanupInProgress = false
+    private var startRequested = false
+    private var accepting = false
     private var nativeAdmitted = false
+    private var activeGeneration: Generation? = null
     private var engine: PluginOnlyEngine? = null
     private var transport: PluginOnlyPliTransport? = null
+    private var pointSession: PluginOnlyPointSession? = null
     private var state = State.UNAVAILABLE
 
     private class Connection(
         val uid: Int,
         val packageName: String,
-        val identity: ICommunityIdentityControlV1,
         val control: IWearTakPluginControl,
         val transport: IPluginTransportHostV1,
-        val identityBinder: IBinder,
+        val pointHost: IPointHostV1,
         val controlBinder: IBinder,
         val transportBinder: IBinder,
+        val pointHostBinder: IBinder,
         val death: IBinder.DeathRecipient,
     )
 
-    internal fun state(): State = synchronized(lock) { state }
+    private class Generation
 
+    private data class Cleanup(
+        val engine: PluginOnlyEngine?,
+        val transport: PluginOnlyPliTransport?,
+        val points: PluginOnlyPointSession?,
+        val remoteTransportActive: Boolean,
+    )
+
+    internal fun state(): State = synchronized(lock) { state }
     fun initialize(uid: Int, packageName: String, extras: Bundle, control: IWearTakPluginControl?) {
         invalidate()
-        if (!enabled() || !trusted(uid, packageName) ||
+        if (!trusted(uid, packageName) ||
             extras.getInt(PLUGIN_ONLY_VERSION, 0) != VERSION ||
-            extras.getInt(CommunityIdentityContract.EXTRA_VERSION, 0) != CommunityIdentityContract.VERSION ||
             extras.getInt(TransportContract.EXTRA_VERSION, 0) != TransportContract.VERSION ||
+            extras.getInt(PointContractV1.EXTRA_VERSION, 0) != PointContractV1.VERSION ||
             control == null
         ) return
-        val identityBinder = extras.getBinder(CommunityIdentityContract.EXTRA_CONTROL) ?: return
         val transportBinder = extras.getBinder(TransportContract.EXTRA_CONTROL) ?: return
+        val pointHostBinder = extras.getBinder(PointContractV1.EXTRA_CONTROL) ?: return
         val controlBinder = control.asBinder() ?: return
-        val identity = ICommunityIdentityControlV1.Stub.asInterface(identityBinder) ?: return
         val transport = IPluginTransportHostV1.Stub.asInterface(transportBinder) ?: return
+        val pointHost = IPointHostV1.Stub.asInterface(pointHostBinder) ?: return
         synchronized(lock) {
-            if (closed || attempted || connection != null) return
+            if (closed || connection != null ||
+                (attempted && !startupRunning && !cleanupInProgress)
+            ) return
             val death = object : IBinder.DeathRecipient {
                 override fun binderDied() {
                     invalidate(this)
                 }
             }
             try {
-                identityBinder.linkToDeath(death, 0)
-                try {
-                    controlBinder.linkToDeath(death, 0)
-                    try {
-                        transportBinder.linkToDeath(death, 0)
-                    } catch (error: RemoteException) {
-                        unlink(controlBinder, death)
-                        throw error
-                    }
-                } catch (error: RemoteException) {
-                    unlink(identityBinder, death)
-                    throw error
-                }
+                listOf(controlBinder, transportBinder, pointHostBinder).forEach { it.linkToDeath(death, 0) }
             } catch (_: RemoteException) {
+                listOf(controlBinder, transportBinder, pointHostBinder).forEach { unlink(it, death) }
                 Log.w(TAG, "Plugin-only host control unavailable")
                 return
             }
-            if (!identityBinder.isBinderAlive || !controlBinder.isBinderAlive || !transportBinder.isBinderAlive) {
-                unlink(identityBinder, death)
-                unlink(controlBinder, death)
-                unlink(transportBinder, death)
+            if (listOf(controlBinder, transportBinder, pointHostBinder).any { !it.isBinderAlive }) {
+                listOf(controlBinder, transportBinder, pointHostBinder).forEach { unlink(it, death) }
                 return
             }
-            connection = Connection(uid, packageName, identity, control, transport, identityBinder, controlBinder, transportBinder, death)
+            connection = Connection(
+                uid, packageName, control, transport, pointHost, controlBinder, transportBinder, pointHostBinder, death,
+            )
         }
     }
 
     fun start() {
-        val selected = synchronized(lock) {
-            if (!enabled() || closed || attempted) return
+        val (selected, generation) = synchronized(lock) {
+            if (!enabled() || closed) return
             val current = connection ?: return
+            if (cleanupInProgress || startupRunning) {
+                startRequested = true
+                return
+            }
+            if (attempted) return
             attempted = true
+            startupRunning = true
+            accepting = true
+            startRequested = false
             state = State.STARTING
-            current
+            Generation().also { activeGeneration = it }.let { current to it }
         }
         try {
             executor.execute {
                 var pending: PluginOnlyEngine? = null
+                var pendingTransport: PluginOnlyPliTransport? = null
                 try {
                     checkValid(selected)
-                    check(recovery.canBegin()) { "Plugin-only recovery state unavailable" }
                     val reads = BoundedSdkCalls(readTimeoutMillis)
                     val inputs = try {
                         reads.invoke { readInputs(selected) }
                     } finally {
                         reads.shutdown()
                     }
-                    checkValid(selected)
-                    check(recovery.markDirty()) { "Plugin-only recovery fence unavailable" }
                     checkValid(selected)
                     val admit: (() -> Unit) -> Unit = { operation ->
                         check(trusted(selected.uid, selected.packageName)) { "Plugin-only host no longer trusted" }
@@ -139,13 +161,15 @@ internal class PluginOnlyStartup(
                         }
                         operation()
                     }
-                    val started = startEngine(inputs.first, inputs.second, admit) { invalidate(selected.death) }
+                    val started = startEngine(inputs.first, inputs.second, admit) {
+                        invalidate(selected.death, generation)
+                    }
                     pending = started
                     val hostStillTrusted = trusted(selected.uid, selected.packageName)
                     val accepted = synchronized(lock) {
                         if (hostStillTrusted && current(selected)) {
                             engine = started
-                            state = State.STARTED
+                            state = State.STARTING
                             true
                         } else {
                             state = State.UNCERTAIN
@@ -153,25 +177,72 @@ internal class PluginOnlyStartup(
                         }
                     }
                     pending = null
-                    if (!accepted) closeEngine(started, null)
+                    if (!accepted) {
+                        synchronized(lock) { cleanupInProgress = true }
+                        closeEngine(started, null)
+                    }
                     if (accepted) {
                         val pli = PluginOnlyPliTransport(
                             selected.transport, selected.uid,
                             { trusted(selected.uid, selected.packageName) },
-                            { synchronized(lock) { current(selected) && engine === started } },
-                            started::publish, ::invalidate,
+                            { synchronized(lock) {
+                                current(selected) && activeGeneration === generation && engine === started
+                            } },
+                            started::publish, { invalidate(selected.death, generation) },
+                            publishHostCot = started::publish,
                         )
+                        pendingTransport = pli
                         synchronized(lock) {
                             check(current(selected) && engine === started)
                             transport = pli
                         }
-                        pli.register()
+                        val transportSession = pli.register()
+                        val points = PluginOnlyPointSession(
+                            selected.pointHost, transportSession, selected.uid,
+                            { trusted(selected.uid, selected.packageName) },
+                            { synchronized(lock) {
+                                current(selected) && activeGeneration === generation && engine === started
+                            } },
+                            readTimeoutMillis,
+                        )
+                        synchronized(lock) {
+                            check(current(selected) && engine === started)
+                            pointSession = points
+                            pendingTransport = null
+                        }
+                        points.register()
+                        check(synchronized(lock) {
+                            current(selected) && engine === started && pointSession === points
+                        }) { "Plugin-only point session unavailable" }
+                        started.startRoutes(
+                            selected.pointHost,
+                            pli,
+                            transportSession,
+                            inputs.second,
+                            { synchronized(lock) {
+                                current(selected) && activeGeneration === generation && engine === started
+                            } },
+                        ) { invalidate(selected.death, generation) }
+                        check(synchronized(lock) {
+                            if (current(selected) && activeGeneration === generation &&
+                                engine === started && pointSession === points
+                            ) {
+                                state = State.STARTED
+                                true
+                            } else false
+                        }) { "Plugin-only routes unavailable" }
                     }
                 } catch (error: Exception) {
                     if (error is InterruptedException) Thread.currentThread().interrupt()
-                    invalidate()
+                    val stopped = synchronized(lock) {
+                        connection === selected && !accepting && !closed
+                    }
+                    if (!stopped) invalidate(selected.death, generation)
                     try {
-                        pending?.close()
+                        if (pending != null) {
+                            synchronized(lock) { cleanupInProgress = true }
+                            closeEngine(checkNotNull(pending), null)
+                        }
                     } catch (closeError: Exception) {
                         if (closeError is InterruptedException) Thread.currentThread().interrupt()
                         error.addSuppressed(closeError)
@@ -180,30 +251,53 @@ internal class PluginOnlyStartup(
                         state = if (nativeAdmitted) State.UNCERTAIN else State.UNAVAILABLE
                     }
                     Log.w(TAG, "Plugin-only startup unavailable")
+                } finally {
+                    try {
+                        pendingTransport?.let {
+                            it.close()
+                            if (!it.awaitLocalDrain(readTimeoutMillis)) {
+                                Log.w(TAG, "Unattached plugin-only transport did not drain")
+                            }
+                        }
+                    } finally {
+                        finishStartup()
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
-            synchronized(lock) { state = State.UNAVAILABLE }
+            synchronized(lock) {
+                startupRunning = false
+                accepting = false
+                activeGeneration = null
+                if (!nativeAdmitted) attempted = false
+                state = if (nativeAdmitted) State.UNCERTAIN else State.UNAVAILABLE
+            }
             Log.w(TAG, "Plugin-only startup could not be scheduled")
         }
     }
 
+    private fun finishStartup() {
+        val restart = synchronized(lock) {
+            startupRunning = false
+            accepting = engine != null
+            if (engine == null && !nativeAdmitted && !cleanupInProgress) {
+                attempted = false
+                if (connection == null) state = State.UNAVAILABLE
+            }
+            startRequested && !closed && !cleanupInProgress && !attempted && connection != null
+        }
+        if (restart) start()
+    }
+
     private fun readInputs(selected: Connection): Pair<DittoSharedKeyProvisioning, String> {
         checkValid(selected)
-        check(selected.identity.version == CommunityIdentityContract.VERSION)
-        checkValid(selected)
-        val result = checkNotNull(selected.identity.readCommunityIdentity())
-        checkValid(selected)
-        require(result.keySet() == setOf(CommunityIdentityContract.KEY_STATUS, CommunityIdentityContract.KEY_IDENTITY))
-        require(result.getString(CommunityIdentityContract.KEY_STATUS) == CommunityIdentityContract.OK)
         val provisioning = DittoCommunityProvisioning.parse(
-            checkNotNull(result.getString(CommunityIdentityContract.KEY_IDENTITY)), System.currentTimeMillis(),
+            communityIdentity().also { require(it.isNotBlank()) { "Ditto COMMUNITY identity is not configured" } },
+            System.currentTimeMillis(),
         )
         checkValid(selected)
         val status = checkNotNull(selected.control.deviceStatus)
         checkValid(selected)
-        require(!status.online && status.summary == "identity" &&
-            status.telemetry.keySet() == setOf(DeviceStatusContract.KEY_TAK_UID))
         val uid = checkNotNull(status.telemetry.getString(DeviceStatusContract.KEY_TAK_UID))
         require(uid.isNotBlank() && uid.length <= 512 && uid.none(Char::isISOControl))
         return provisioning to uid
@@ -216,58 +310,118 @@ internal class PluginOnlyStartup(
     }
 
     private fun current(selected: Connection): Boolean =
-        enabled() && !closed && connection === selected && selected.identityBinder.isBinderAlive &&
-            selected.controlBinder.isBinderAlive && selected.transportBinder.isBinderAlive
+        enabled() && !closed && accepting && connection === selected && selected.controlBinder.isBinderAlive &&
+            selected.transportBinder.isBinderAlive && selected.pointHostBinder.isBinderAlive
 
     fun invalidate() = invalidate(null)
 
-    private fun invalidate(recipient: IBinder.DeathRecipient?) {
-        val (stopped, pli) = synchronized(lock) {
+    private fun invalidate(recipient: IBinder.DeathRecipient?, expectedGeneration: Generation? = null) {
+        val cleanup = synchronized(lock) {
             val previous = connection
             if (recipient != null && previous?.death !== recipient) return
+            if (expectedGeneration != null && activeGeneration !== expectedGeneration) return
             connection = null
+            accepting = false
+            startRequested = false
+            activeGeneration = null
             if (nativeAdmitted) state = State.UNCERTAIN else state = State.UNAVAILABLE
             if (previous != null) {
-                unlink(previous.identityBinder, previous.death)
                 unlink(previous.controlBinder, previous.death)
                 unlink(previous.transportBinder, previous.death)
+                unlink(previous.pointHostBinder, previous.death)
             }
-            val result = engine to transport
+            val result = Triple(engine, transport, pointSession)
             engine = null
             transport = null
-            result
+            pointSession = null
+            if (result.first != null) cleanupInProgress = true
+            else if (!startupRunning && !nativeAdmitted && !cleanupInProgress) attempted = false
+            Cleanup(
+                result.first, result.second, result.third,
+                remoteTransportActive = previous?.transportBinder?.isBinderAlive == true,
+            )
         }
-        pli?.close()
-        if (stopped != null) {
+        val revoked = cleanup.points?.revoke() ?: true
+        cleanup.transport?.close()
+        if (cleanup.engine != null) {
             try {
                 executor.execute {
-                    try {
-                        closeEngine(stopped, pli)
-                    } catch (error: Exception) {
-                        if (error is InterruptedException) Thread.currentThread().interrupt()
-                        Log.w(TAG, "Plugin-only cleanup failed")
-                    }
+                    closeEngine(
+                        cleanup.engine,
+                        cleanup.transport,
+                        revoked,
+                        cleanup.remoteTransportActive,
+                    )
                 }
             } catch (_: RejectedExecutionException) {
+                synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
                 Log.w(TAG, "Plugin-only cleanup could not be scheduled")
             }
         }
     }
 
-    private fun closeEngine(stopped: PluginOnlyEngine, pli: PluginOnlyPliTransport?) {
-        val drained = pli?.awaitClosed(readTimeoutMillis) ?: true
-        stopped.close()
-        if (!drained) {
-            Log.w(TAG, "Plugin-only transport did not drain; recovery remains uncertain")
-            return
-        }
-        if (recovery.markCleanAfterLocalShutdown()) {
-            synchronized(lock) {
-                nativeAdmitted = false
-                state = State.UNAVAILABLE
+    private fun closeEngine(
+        stopped: PluginOnlyEngine,
+        pli: PluginOnlyPliTransport?,
+        pointRevoked: Boolean = true,
+        remoteTransportActive: Boolean = false,
+    ) {
+        var proven = false
+        try {
+            val drained = if (remoteTransportActive) {
+                pli?.awaitSessionClosed(readTimeoutMillis) ?: true
+            } else {
+                pli?.awaitLocalDrain(readTimeoutMillis) ?: true
             }
-        } else {
-            Log.w(TAG, "Plugin-only recovery fence could not be cleared")
+            stopped.close()
+            proven = pointRevoked && drained && stopped.shutdownProven()
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            Log.w(TAG, "Plugin-only local shutdown failed")
+        }
+        val restart = synchronized(lock) {
+            cleanupInProgress = false
+            if (proven) {
+                nativeAdmitted = false
+                attempted = false
+                if (!startupRunning) state = State.UNAVAILABLE
+            } else {
+                attempted = true
+                state = State.UNCERTAIN
+            }
+            startRequested && proven && !startupRunning && !closed && connection != null
+        }
+        if (restart) start()
+    }
+
+    fun stop() {
+        val cleanup = synchronized(lock) {
+            accepting = false
+            startRequested = false
+            activeGeneration = null
+            if (nativeAdmitted) state = State.UNCERTAIN else state = State.UNAVAILABLE
+            val result = Triple(engine, transport, pointSession)
+            val remoteTransportActive = connection?.transportBinder?.isBinderAlive == true
+            engine = null
+            transport = null
+            pointSession = null
+            if (result.first != null) cleanupInProgress = true
+            else if (!startupRunning && !nativeAdmitted && !cleanupInProgress) attempted = false
+            Cleanup(result.first, result.second, result.third, remoteTransportActive)
+        }
+        val revoked = cleanup.points?.revoke() ?: true
+        cleanup.transport?.close()
+        if (cleanup.engine != null) {
+            try {
+                executor.execute {
+                    closeEngine(
+                        cleanup.engine, cleanup.transport, revoked, cleanup.remoteTransportActive,
+                    )
+                }
+            } catch (_: RejectedExecutionException) {
+                synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
+                Log.w(TAG, "Plugin-only local shutdown could not be scheduled")
+            }
         }
     }
 
@@ -290,9 +444,26 @@ internal class PluginOnlyStartup(
         private const val VERSION = 1
         private const val TAG = "DittoPluginOnly"
 
-        fun production(context: Context, recovery: RecoveryFence): PluginOnlyStartup {
+        fun production(context: Context): PluginOnlyStartup {
             val trust = CommunityHostTrust(context.packageManager)
-            return PluginOnlyStartup({ false }, trust::matches, recovery, { provisioning, uid, admit, failed ->
+            val settings by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+                PdlMigrationStore.forApp(context).also {
+                    it.initializeStandalone(BuildConfig.DITTO_COMMUNITY_IDENTITY)
+                }
+            }
+            val hasStoredSettings by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+                PdlMigrationStore.hasAppState(
+                    context,
+                    verifyMissingState = BuildConfig.DITTO_COMMUNITY_IDENTITY.isNotBlank(),
+                )
+            }
+            val selectedIdentity = {
+                if (hasStoredSettings) settings.selectedIdentity()
+                else BuildConfig.DITTO_COMMUNITY_IDENTITY.takeIf(String::isNotBlank)
+            }
+            return PluginOnlyStartup(
+                { !selectedIdentity().isNullOrBlank() },
+                trust::matches, null, { provisioning, uid, admit, failed ->
                 val calls = BoundedSdkCalls(5_000)
                 var engine: DittoPluginEngine? = null
                 var monitor: DittoNetworkMonitor? = null
@@ -320,13 +491,38 @@ internal class PluginOnlyStartup(
                     calls.invoke { admit { active.runtime.startSync() } }
                     network.requireHealthy()
                     object : PluginOnlyEngine {
+                        private var proven = false
+
                         override fun publish(xml: String, valid: () -> Boolean) {
                             calls.invoke { admit { active.publish(xml, valid) } }
+                        }
+
+                        override fun publish(
+                            xml: String,
+                            senderUid: String?,
+                            senderCallsign: String?,
+                            valid: () -> Boolean,
+                        ) {
+                            calls.invoke { admit { active.publishHostCot(xml, senderUid, senderCallsign, valid) } }
+                        }
+
+                        override fun startRoutes(
+                            pointHost: IPointHostV1,
+                            transport: PluginOnlyPliTransport,
+                            sessionId: String,
+                            ownerUid: String,
+                            valid: () -> Boolean,
+                            failed: () -> Unit,
+                        ) {
+                            active.startHostEgress(pointHost, transport, sessionId, ownerUid, valid, failed)
                         }
 
                         override fun close() {
                             try {
                                 network.close()
+                                check(active.closeHostEgress()) {
+                                    "Ditto host egress did not drain"
+                                }
                                 try {
                                     calls.invoke { active.runtime.stopSync() }
                                 } finally {
@@ -335,7 +531,10 @@ internal class PluginOnlyStartup(
                             } finally {
                                 calls.shutdown()
                             }
+                            proven = network.awaitClosed() && calls.awaitClosed()
                         }
+
+                        override fun shutdownProven() = proven
                     }
                 } catch (error: Exception) {
                     try {
@@ -349,7 +548,7 @@ internal class PluginOnlyStartup(
                     throw error
                 }
 
-            })
+            }, communityIdentity = { checkNotNull(selectedIdentity()) { "Selected PDL unavailable" } })
         }
     }
 }

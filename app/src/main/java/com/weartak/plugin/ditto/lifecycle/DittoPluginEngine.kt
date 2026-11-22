@@ -2,15 +2,36 @@
 package com.weartak.plugin.ditto.lifecycle
 
 import android.content.Context
+import android.os.ParcelFileDescriptor
+import com.weartak.plugin.ditto.document.DittoContentWriter
+import com.weartak.plugin.ditto.document.DittoChatDocument
+import com.weartak.plugin.ditto.document.DittoCotDocument
+import com.weartak.plugin.ditto.document.DittoCotXml
+import com.weartak.plugin.ditto.document.DittoPointIngress
+import com.weartak.plugin.ditto.document.DittoPointLedger
+import com.weartak.plugin.ditto.document.DittoPointWriter
+import com.weartak.plugin.ditto.document.DittoMapDocument
 import com.weartak.plugin.ditto.document.DittoPliTransport
 import com.weartak.plugin.ditto.document.DittoTrackWriter
+import com.weartak.plugin.ditto.document.PointCotMaterializer
+import com.weartak.plugin.ditto.document.PointOperationInbox
+import com.weartak.plugin.ditto.PluginOnlyPliTransport
+import com.weartak.plugin.ditto.group.COMMUNITY
 import com.weartak.plugin.ditto.group.PrivateGroups
 import com.weartak.plugin.ditto.policy.DittoSdkTransportConfig
+import com.weartak.plugin.sdk.point.v1.IPointHostV1
+import com.weartak.plugin.sdk.point.v1.PointContractV1
+import com.weartak.plugin.sdk.point.v1.PointOperationV1
+import com.weartak.plugin.sdk.point.v1.PointResultV1
 import live.ditto.transports.DittoTransportConfig
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import org.w3c.dom.Element
 
 /**
- * Inactive composition only. Callers must enforce the existing authenticated ownership,
- * lifecycle, provisioning and private-profile gates before creating or using an engine.
+ * Plugin-owned runtime composition. Callers must enforce authenticated plugin lifecycle,
+ * host compatibility, provisioning and runtime cleanup before creating or using an engine.
  */
 internal class DittoPluginEngine(
     val runtime: DittoRuntimeHandle,
@@ -20,8 +41,28 @@ internal class DittoPluginEngine(
     private val trackWriter: DittoTrackWriter,
     private val metadata: () -> DittoPliTransport.Metadata,
 ) {
+    private var pointLedger: DittoPointLedger? = null
+    private var pointWriter: DittoPointWriter? = null
+    private var pointDirectory: File? = null
     private var websocketUrls: Set<String>? = null
     private var hostUid: String? = null
+    private var contentWriter: DittoContentWriter? = null
+    private var groups: PrivateGroups? = null
+    private var hostSubscriptions: DittoLiveSubscriptions? = null
+    private val sentPointRevisions = mutableMapOf<String, String>()
+
+    internal fun configurePointEgress(
+        ledger: DittoPointLedger,
+        writer: DittoPointWriter,
+        directory: File,
+    ) {
+        pointLedger = ledger
+        pointWriter = writer
+        pointDirectory = directory
+    }
+
+    @Synchronized
+    fun transportInitialized(): Boolean = websocketUrls != null && hostUid != null
 
     @Synchronized
     fun initializeTransport(uid: String) {
@@ -59,6 +100,221 @@ internal class DittoPluginEngine(
         trackWriter.publish(xml, metadata(), checkNotNull(hostUid), leaseValid)
     }
 
+    @Synchronized
+    fun publishHostCot(
+        xml: String,
+        senderUid: String?,
+        senderCallsign: String?,
+        valid: () -> Boolean,
+    ) {
+        check(websocketUrls != null && valid()) { "Ditto session unavailable" }
+        val event = DittoCotXml.parseEvent(xml)
+        val type = event.getAttribute("type")
+        val uid = senderUid?.takeIf(String::isNotBlank)
+            ?: throw IllegalArgumentException("CoT sender identity unavailable")
+        when {
+            type == "b-t-f" -> checkNotNull(contentWriter).publishChat(xml, metadata().peerKey, uid, valid)
+            type.startsWith("b-a-") -> {
+                val input = alertInput(event, xml, uid, senderCallsign)
+                checkNotNull(contentWriter).publishAlert(input, uid, valid)
+            }
+            type == "t-x-d-d" -> {
+                val link = single(event, "link")
+                val target = link.getAttribute("uid")
+                require(target.isNotBlank() && link.getAttribute("relation") == "none" &&
+                    link.getAttribute("type") == "none" &&
+                    event.getElementsByTagName("__forcedelete").length == 1) {
+                    "Invalid marker clear"
+                }
+                val ledger = checkNotNull(pointLedger) { "Point ledger unavailable" }
+                ledger.delete(target, uid, System.currentTimeMillis())
+                ledger.retry(checkNotNull(pointWriter)::write) { throw it }
+            }
+            DittoCotDocument.isMarkerType(type) -> {
+                val ledger = checkNotNull(pointLedger) { "Point ledger unavailable" }
+                val peer = metadata().peerKey
+                val pointUid = event.getAttribute("uid")
+                require(pointUid.isNotBlank() && single(event, "link").getAttribute("uid") == uid) {
+                    "Invalid marker owner"
+                }
+                val payload = xml.toByteArray(Charsets.UTF_8)
+                val eventTime = java.time.Instant.parse(event.getAttribute("time")).toEpochMilli()
+                val operation = PointOperationV1(
+                    PointContractV1.HOST_TO_PLUGIN, PointContractV1.UPSERT, UUID.randomUUID().toString(),
+                    null, uid, pointUid, null, eventTime, 0,
+                    senderCallsign ?: throw IllegalArgumentException("CoT sender callsign unavailable"),
+                    PointContractV1.PAYLOAD_COT_UTF8, payload.size,
+                )
+                val document = PointCotMaterializer.materialize(operation, payload, uid, peer)
+                if (!ledger.owns(pointUid)) ledger.created(pointUid, uid)
+                ledger.publish(document, checkNotNull(pointWriter)::write)
+            }
+            else -> trackWriter.publish(xml, metadata(), uid, valid)
+        }
+    }
+
+    @Synchronized
+    fun publishChat(xml: String, sessionValid: () -> Boolean) {
+        check(websocketUrls != null && sessionValid()) { "Chat session unavailable" }
+        checkNotNull(contentWriter) { "Chat writer unavailable" }
+            .publishChat(xml, metadata().peerKey, checkNotNull(hostUid), sessionValid)
+    }
+
+    @Synchronized
+    fun publishAlert(input: DittoMapDocument.Input, sessionValid: () -> Boolean) {
+        check(websocketUrls != null && sessionValid()) { "Alert session unavailable" }
+        check(input.peerKey == metadata().peerKey) { "Invalid alert session" }
+        checkNotNull(contentWriter) { "Alert writer unavailable" }
+            .publishAlert(input, checkNotNull(hostUid), sessionValid)
+    }
+
+    /** Caller must revoke and drain subscriptions on group changes and before closing runtime. */
+    fun subscriptions(
+        receive: (String, List<Map<String, Any?>>, () -> Boolean) -> Unit,
+        valid: () -> Boolean,
+        failed: () -> Unit,
+    ): DittoLiveSubscriptions {
+        val sdk = (runtime as? DittoSdkRuntimeHandle)?.ditto
+            ?: throw IllegalStateException("Ditto SDK runtime unavailable")
+        val guard = communitySubscriptionGuard(checkNotNull(groups), valid)
+        return DittoLiveSubscriptions.forSdk(sdk, receive, guard, failed)
+    }
+
+    @Synchronized
+    fun startHostEgress(
+        pointHost: IPointHostV1,
+        transport: PluginOnlyPliTransport,
+        sessionId: String,
+        ownerUid: String,
+        valid: () -> Boolean,
+        failed: () -> Unit,
+    ) {
+        check(hostSubscriptions == null && valid()) { "Ditto host egress unavailable" }
+        val active = subscriptions({ collection, documents, sessionValid ->
+            documents.forEach { document ->
+                check(sessionValid()) { "Ditto host egress unavailable" }
+                if (collection == "mapitem" && pointMetadata(document)) {
+                    sendPoint(pointHost, sessionId, ownerUid, document, sessionValid)
+                } else {
+                val decoded = if (collection == "chat") DittoChatDocument.decode(document)
+                    else DittoCotDocument.decode(document)
+                val cot = decoded.xml
+                    transport.sendCot(
+                        cot,
+                        decoded.author,
+                        document["e"] as? String ?: decoded.author,
+                        decoded.uid,
+                        decoded.time,
+                        sessionValid,
+                    )
+                }
+            }
+        }, valid, failed)
+        active.start()
+        hostSubscriptions = active
+    }
+
+    @Synchronized
+    fun closeHostEgress(timeoutMillis: Long = 5_000): Boolean {
+        require(timeoutMillis > 0)
+        val active = synchronized(this) {
+            hostSubscriptions.also { hostSubscriptions = null }
+        }
+        if (active == null) return true
+        active.close()
+        return active.awaitClosed(timeoutMillis)
+    }
+
+    private fun sendPoint(
+        host: IPointHostV1,
+        sessionId: String,
+        ownerUid: String,
+        raw: Map<String, Any?>,
+        valid: () -> Boolean,
+    ) {
+        val point = DittoPointIngress.decodePoint(raw)
+        if (point.document.author == ownerUid) return
+        val revision = point.document.fingerprint + ":" + point.deletedAt
+        if (sentPointRevisions[point.document.uid] == revision) return
+        val operation = PointOperationV1(
+            PointContractV1.PLUGIN_TO_HOST,
+            if (point.deleted) PointContractV1.DELETE else PointContractV1.UPSERT,
+            UUID.randomUUID().toString(),
+            point.document.peer,
+            point.document.author,
+            point.document.uid,
+            point.document.fingerprint,
+            point.document.time,
+            point.deletedAt ?: 0L,
+            raw["c"] as? String ?: raw["e"] as? String,
+            if (point.deleted) PointContractV1.PAYLOAD_NONE else PointContractV1.PAYLOAD_COT_UTF8,
+            if (point.deleted) 0 else point.document.xml.toByteArray(Charsets.UTF_8).size,
+        )
+        val hasPayload = !point.deleted
+        require(PointContractV1.isValidOperation(operation, hasPayload)) { "Invalid outbound point" }
+        check(valid()) { "Ditto host egress unavailable" }
+        val result = if (hasPayload) {
+            withReadOnlyPayload(checkNotNull(pointDirectory), point.document.xml.toByteArray(Charsets.UTF_8)) { fd ->
+                host.apply(sessionId, operation, fd)
+            }
+        } else {
+            host.apply(sessionId, operation, null)
+        }
+        check(PointContractV1.isValidResult(operation, result) &&
+            result.code in setOf(PointContractV1.LOCAL_PROCESSED, PointContractV1.LOCAL_POINT_PROTECTED)) {
+            "Point host application unavailable"
+        }
+        sentPointRevisions[point.document.uid] = revision
+    }
+
+    private fun pointMetadata(document: Map<String, Any?>): Boolean =
+        document[DittoPointLedger.METADATA] is Map<*, *>
+
+    private fun withReadOnlyPayload(directory: File, bytes: ByteArray, action: (ParcelFileDescriptor) -> PointResultV1): PointResultV1 {
+        val file = File.createTempFile("ditto-point-", ".cot", directory)
+        try {
+            FileOutputStream(file).use { it.write(bytes); it.fd.sync() }
+            check(file.setReadable(false, false) && file.setReadable(true, true)) { "Point payload permissions unavailable" }
+            return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use(action)
+        } finally {
+            check(file.delete() || !file.exists()) { "Point payload cleanup failed" }
+        }
+    }
+
+    private fun alertInput(event: Element, xml: String, senderUid: String, fallbackCallsign: String?): DittoMapDocument.Input {
+        val point = single(event, "point")
+        val contact = event.getElementsByTagName("contact").item(0) as? Element
+        fun number(name: String) = point.getAttribute(name).toDoubleOrNull()
+            ?: throw IllegalArgumentException("Invalid alert location")
+        val detail = DittoCotXml.eventDetail(xml)
+        return DittoMapDocument.Input(
+            collection = DittoMapDocument.Collection.ALERT,
+            uid = event.getAttribute("uid"),
+            authorUid = senderUid,
+            authorCallsign = contact?.getAttribute("callsign")?.takeIf(String::isNotBlank)
+                ?: fallbackCallsign?.takeIf(String::isNotBlank) ?: senderUid,
+            eventCallsign = contact?.getAttribute("callsign"),
+            peerKey = metadata().peerKey,
+            timeMillis = java.time.Instant.parse(event.getAttribute("time")).toEpochMilli(),
+            staleMillis = java.time.Instant.parse(event.getAttribute("stale")).toEpochMilli(),
+            latitude = number("lat"),
+            longitude = number("lon"),
+            hae = number("hae"),
+            ce = number("ce"),
+            le = number("le"),
+            how = event.getAttribute("how"),
+            access = event.getAttribute("access"),
+            detailXml = detail,
+            type = event.getAttribute("type"),
+        )
+    }
+
+    private fun single(parent: Element, name: String): Element {
+        val nodes = parent.getElementsByTagName(name)
+        require(nodes.length == 1) { "Invalid CoT structure" }
+        return nodes.item(0) as Element
+    }
+
     companion object {
         fun fromPdl(
             encoded: String,
@@ -74,6 +330,10 @@ internal class DittoPluginEngine(
         fun forSdk(context: Context, provisioning: DittoSharedKeyProvisioning, groups: PrivateGroups): DittoPluginEngine {
             val handle = DittoSdkRuntimeFactory(context, provisioning).create()
             val ditto = handle.ditto
+            PointOperationInbox.forApp(context)
+            val pointLedger = DittoPointLedger(
+                context.getSharedPreferences("ditto-owned-points", Context.MODE_PRIVATE),
+            )
             return DittoPluginEngine(
                 handle,
                 readTransport = { ditto.transportConfig },
@@ -87,7 +347,25 @@ internal class DittoPluginEngine(
                         ditto.deviceName,
                     )
                 },
-            )
+            ).apply {
+                configurePointEgress(
+                    ledger = pointLedger,
+                    writer = DittoPointWriter.forSdk(ditto),
+                    directory = context.applicationContext.noBackupFilesDir,
+                )
+                contentWriter = DittoContentWriter.forSdk(groups, ditto)
+                this.groups = groups
+            }
+        }
+
+        internal fun communitySubscriptionGuard(groups: PrivateGroups, valid: () -> Boolean): () -> Boolean {
+            val scope = groups.replayScope()
+            check(scope.groupId == COMMUNITY) { "Private group subscriptions are not available" }
+            return {
+                valid() && groups.replayScope().let {
+                    it.groupId == scope.groupId && it.generation == scope.generation && it.owner === scope.owner
+                }
+            }
         }
     }
 }

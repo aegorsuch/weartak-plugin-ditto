@@ -13,12 +13,14 @@ import com.weartak.plugin.sdk.transport.aidl.IPluginTransportCallbackV1
 import com.weartak.plugin.sdk.transport.aidl.IPluginTransportHostV1
 import com.weartak.plugin.sdk.transport.model.TransportCapabilitiesParcel
 import com.weartak.plugin.sdk.transport.model.TransportDeliveryParcel
+import com.weartak.plugin.sdk.transport.model.TransportMessageParcel
 import com.weartak.plugin.sdk.transport.model.TransportResultParcel
 import com.weartak.plugin.sdk.transport.model.TransportSendRequestParcel
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.UUID
 
 internal class PluginOnlyPliTransport(
     private val host: IPluginTransportHostV1,
@@ -31,24 +33,28 @@ internal class PluginOnlyPliTransport(
         Thread(it, "ditto-pli-transport").apply { isDaemon = true }
     },
     private val now: () -> Long = System::currentTimeMillis,
+    private val publishHostCot: ((String, String?, String?, () -> Boolean) -> Unit)? = null,
 ) : AutoCloseable {
     private val lock = Any()
     private var closed = false
     private var registrationAttempted = false
     private var drainUncertain = false
     private var unregistered = false
+    private var registrationCalls: BoundedSdkCalls? = null
     private var session: TransportSession? = null
     private var pending: Pending? = null
 
     private class Pending(val request: TransportSendRequestParcel) {
         var executing = false
         var cancelled = false
+        var effectStarted = false
+        var retiredBeforeEffect = false
     }
 
     private val capabilities = TransportCapabilitiesParcel(
         version = TransportContract.VERSION,
         outboundPayloadKinds = listOf(TransportPayloadKind.COT_XML_UTF8),
-        inboundPayloadKinds = emptyList(),
+        inboundPayloadKinds = listOf(TransportPayloadKind.COT_XML_UTF8),
         channelIds = listOf(CHANNEL),
         maxPayloadBytes = TransportContract.MAX_PAYLOAD_BYTES,
         maxPendingMessages = 1,
@@ -89,8 +95,18 @@ internal class PluginOnlyPliTransport(
             try {
                 executor.execute { process(item) }
             } catch (_: RejectedExecutionException) {
-                synchronized(lock) { if (pending === item) pending = null }
-                fail()
+                val harmlessRetirement = synchronized(lock) {
+                    if (closed && !item.effectStarted) {
+                        item.cancelled = true
+                        item.retiredBeforeEffect = true
+                        if (pending === item) pending = null
+                        true
+                    } else {
+                        if (pending === item) pending = null
+                        false
+                    }
+                }
+                if (!harmlessRetirement) fail()
                 return result(TransportResultCode.UNAVAILABLE)
             }
             return result(TransportResultCode.ACCEPTED, request.sessionId)
@@ -117,42 +133,111 @@ internal class PluginOnlyPliTransport(
             if (!authorized()) return
             val matches = synchronized(lock) {
                 !closed && (session?.sessionId == sessionId ||
-                    (registrationAttempted && session == null))
+                    (registrationAttempted && session == null)) && connectionValid()
             }
             if (matches) fail()
         }
     }
 
-    fun register() {
+    fun register(): String {
         synchronized(lock) {
             check(!closed && !registrationAttempted)
             registrationAttempted = true
         }
         val calls = BoundedSdkCalls(5_000)
-        try {
+        synchronized(lock) { registrationCalls = calls }
+        val id = try {
             check(connectionValid() && trusted())
             val response = calls.invoke { host.registerTransport(capabilities, callback) }
             val id = response.sessionId
             check(response.code == TransportResultCode.ACCEPTED && id != null && TransportValidator.id(id))
-            val localCapabilities = capabilities.copy(
-                outboundPayloadKinds = emptyList(),
-                inboundPayloadKinds = listOf(TransportPayloadKind.COT_XML_UTF8),
-            )
+            val installed = synchronized(lock) {
+                if (closed || !connectionValid()) false
+                else {
+                    session = TransportSession(id, hostUid, capabilities, now)
+                    true
+                }
+            }
+            if (!installed) {
+                unregisterUnclaimedSession(id)
+                throw IllegalStateException("Transport session no longer active")
+            }
+            id
+        } catch (error: Exception) {
+            synchronized(lock) { if (!unregistered) drainUncertain = true }
+            throw error
+        } finally {
+            calls.shutdown()
+        }
+        return id
+    }
+
+    private fun unregisterUnclaimedSession(sessionId: String) {
+        val calls = BoundedSdkCalls(5_000)
+        try {
+            val result = calls.invoke { host.unregisterTransport(sessionId) }
+            check(result.code == TransportResultCode.ACCEPTED) { "Unclaimed transport session cleanup failed" }
             synchronized(lock) {
-                check(!closed && connectionValid())
-                session = TransportSession(id, hostUid, localCapabilities, now)
+                unregistered = true
+                drainUncertain = false
             }
         } catch (error: Exception) {
             synchronized(lock) { drainUncertain = true }
+            if (error is InterruptedException) Thread.currentThread().interrupt()
             throw error
         } finally {
             calls.shutdown()
         }
     }
 
+    fun sendCot(
+        xml: String,
+        senderUid: String,
+        senderCallsign: String,
+        externalId: String,
+        sentAtEpochMillis: Long,
+        valid: () -> Boolean,
+    ) {
+        require(senderUid.isNotBlank() && senderCallsign.isNotBlank() && externalId.isNotBlank())
+        val active = synchronized(lock) {
+            check(!closed && connectionValid() && valid()) { "Inactive transport session" }
+            checkNotNull(session) { "Transport session unavailable" }
+        }
+        val bytes = xml.toByteArray(Charsets.UTF_8)
+        require(bytes.isNotEmpty() && bytes.size <= TransportContract.MAX_PAYLOAD_BYTES) {
+            "Invalid CoT payload"
+        }
+        val message = TransportMessageParcel(
+            UUID.randomUUID().toString(),
+            TransportPayloadKind.COT_XML_UTF8,
+            bytes,
+            senderUid,
+            null,
+            senderCallsign,
+            null,
+            externalId,
+            sentAtEpochMillis,
+        )
+        val calls = BoundedSdkCalls(5_000)
+        try {
+            val result = calls.invoke {
+                check(connectionValid() && valid())
+                host.receiveMessage(active.sessionId, CHANNEL, message)
+            }
+            check(result.code == TransportResultCode.ACCEPTED && result.sessionId == active.sessionId) {
+                "CoT dispatch unavailable"
+            }
+        } finally {
+            calls.shutdown()
+        }
+    }
+
     private fun process(item: Pending) {
+        var reportAttempted = false
+        var effectCompleted = false
         try {
             val shouldPublish = synchronized(lock) {
+                if (item.retiredBeforeEffect) return@synchronized false
                 check(!closed && pending === item && session?.sessionId == item.request.sessionId && connectionValid())
                 if (item.cancelled) false else {
                     check(deadlineError(item.request.deadlineEpochMillis) == null)
@@ -163,38 +248,79 @@ internal class PluginOnlyPliTransport(
             if (shouldPublish) {
                 val decoder = Charsets.UTF_8.newDecoder()
                 val xml = decoder.decode(java.nio.ByteBuffer.wrap(item.request.message.payload)).toString()
-                publish(xml) {
+                val mayPublish = synchronized(lock) {
+                    if (item.retiredBeforeEffect) false else {
+                        check(!closed && pending === item && connectionValid())
+                        item.effectStarted = true
+                        true
+                    }
+                }
+                if (!mayPublish) return
+                val valid = {
                     trusted() && synchronized(lock) {
                         !closed && pending === item && item.executing &&
                             session?.sessionId == item.request.sessionId && connectionValid() &&
                             deadlineError(item.request.deadlineEpochMillis) == null
                     }
                 }
+                val hostCot = publishHostCot
+                if (hostCot == null) publish(xml, valid)
+                else hostCot(xml, item.request.message.senderUid, item.request.message.senderCallsign, valid)
+                effectCompleted = true
             }
-            val active = synchronized(lock) {
+            synchronized(lock) {
                 check(!closed && pending === item && session?.sessionId == item.request.sessionId && connectionValid())
                 check(deadlineError(item.request.deadlineEpochMillis) == null)
-                checkNotNull(session)
             }
             val stage = if (shouldPublish) TransportDeliveryStage.CHANNEL_SUBMITTED else TransportDeliveryStage.CANCELLED
-            val calls = BoundedSdkCalls(5_000)
-            try {
-                val receipt = calls.invoke {
-                    host.reportDelivery(
-                        active.sessionId,
-                        TransportDeliveryParcel(item.request.message.messageId, CHANNEL, 1, stage),
-                    )
-                }
-                check(receipt.code == TransportResultCode.ACCEPTED)
-            } finally {
-                calls.shutdown()
-            }
+            reportAttempted = true
+            reportDelivery(item, stage)
             synchronized(lock) { if (pending === item) pending = null }
         } catch (error: Exception) {
+            val harmlessRetirement = synchronized(lock) {
+                item.retiredBeforeEffect && !item.effectStarted
+            }
+            if (harmlessRetirement) return
+            val completedRetirement = synchronized(lock) {
+                closed && item.effectStarted && effectCompleted
+            }
+            if (completedRetirement) {
+                synchronized(lock) { if (pending === item) pending = null }
+                return
+            }
+            if (!reportAttempted) {
+                try {
+                    reportDelivery(item, TransportDeliveryStage.FAILED)
+                } catch (reportError: Exception) {
+                    error.addSuppressed(reportError)
+                    Log.w(TAG, "Transport failure report unavailable")
+                }
+            }
             synchronized(lock) { drainUncertain = true }
             if (error is InterruptedException) Thread.currentThread().interrupt()
             Log.w(TAG, "PLI transport failed; reconnect required")
             fail()
+        }
+    }
+
+    private fun reportDelivery(item: Pending, stage: Int) {
+        val active = synchronized(lock) {
+            val current = session
+            if (closed || pending !== item || current?.sessionId != item.request.sessionId ||
+                !connectionValid()
+            ) null else current
+        } ?: return
+        val calls = BoundedSdkCalls(5_000)
+        try {
+            val result = calls.invoke {
+                host.reportDelivery(
+                    active.sessionId,
+                    TransportDeliveryParcel(item.request.message.messageId, CHANNEL, 1, stage),
+                )
+            }
+            check(result.code == TransportResultCode.ACCEPTED)
+        } finally {
+            calls.shutdown()
         }
     }
 
@@ -210,8 +336,9 @@ internal class PluginOnlyPliTransport(
     }
 
     private fun fail() {
+        val notify = synchronized(lock) { !closed } && connectionValid()
         close()
-        failed()
+        if (notify) failed()
     }
 
     override fun close() {
@@ -219,8 +346,14 @@ internal class PluginOnlyPliTransport(
             if (closed) return
             closed = true
             val id = session?.sessionId
-            if (registrationAttempted && id == null) drainUncertain = true
+            if (registrationAttempted && id == null && !unregistered) drainUncertain = true
             if (!registrationAttempted) unregistered = true
+            pending?.let {
+                if (!it.effectStarted) {
+                    it.cancelled = true
+                    it.retiredBeforeEffect = true
+                }
+            }
             session?.close()
             session = null
             pending = null
@@ -266,11 +399,40 @@ internal class PluginOnlyPliTransport(
         return terminated && synchronized(lock) { closed && unregistered && !drainUncertain }
     }
 
+    fun awaitSessionClosed(timeoutMillis: Long): Boolean {
+        require(timeoutMillis > 0)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        val terminated = try {
+            executor.awaitTermination(remainingMillis(deadline), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+        if (!terminated) return false
+        val calls = synchronized(lock) { registrationCalls }
+        if (calls != null && !calls.awaitTerminated(remainingMillis(deadline))) return false
+        return synchronized(lock) { closed && unregistered && !drainUncertain }
+    }
+
+    fun awaitLocalDrain(timeoutMillis: Long): Boolean {
+        require(timeoutMillis > 0)
+        val terminated = try {
+            executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+        return terminated && synchronized(lock) { closed }
+    }
+
     private fun result(code: Int, sessionId: String? = null) =
         TransportResultParcel(code, sessionId, null)
 
+    private fun remainingMillis(deadlineNanos: Long): Long =
+        maxOf(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()))
+
     companion object {
-        const val CHANNEL = "ditto-pli-v1"
+        const val CHANNEL = "ditto-v1"
         private const val TAG = "DittoPluginOnlyPli"
     }
 }

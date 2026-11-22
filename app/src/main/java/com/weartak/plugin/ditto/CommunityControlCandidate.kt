@@ -18,9 +18,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Production runtime provisioning remains disabled until ownership and recovery are proven.
- */
+/** Legacy host-identity candidate; standalone plugin startup does not consume it. */
 internal class CommunityControlCandidate(
     private val trustHost: (Int, String) -> Boolean,
     private val readAllowed: () -> Boolean = { false },

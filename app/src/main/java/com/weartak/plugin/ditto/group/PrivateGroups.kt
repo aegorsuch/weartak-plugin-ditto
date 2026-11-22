@@ -399,8 +399,26 @@ internal class PrivateGroups private constructor(
     /** Writer must synchronously accept the immutable document without waiting on this lock. */
     @Synchronized
     fun writePreparedTrack(prepared: PreparedPublication, write: (Map<String, Any?>) -> Unit) {
-        check(!publicationInProgress) { "Track publication already in progress" }
-        require(prepared.kind == PrivateContentKind.LOCATION) { "Expected track publication" }
+        writePrepared(prepared, PrivateContentKind.LOCATION, write)
+    }
+
+    @Synchronized
+    fun writePreparedChat(prepared: PreparedPublication, write: (Map<String, Any?>) -> Unit) {
+        writePrepared(prepared, PrivateContentKind.CHAT, write)
+    }
+
+    @Synchronized
+    fun writePreparedMap(prepared: PreparedPublication, write: (Map<String, Any?>) -> Unit) {
+        writePrepared(prepared, PrivateContentKind.MAP, write)
+    }
+
+    private fun writePrepared(
+        prepared: PreparedPublication,
+        kind: PrivateContentKind,
+        write: (Map<String, Any?>) -> Unit,
+    ) {
+        check(!publicationInProgress) { "Publication already in progress" }
+        require(prepared.kind == kind) { "Unexpected publication kind" }
         val document = release(prepared)
         publicationInProgress = true
         try {
@@ -447,7 +465,7 @@ internal class PrivateGroups private constructor(
 
     private fun update(next: State) {
         check(!publicationInProgress || next.selected == state.selected && next.generation == state.generation) {
-            "Group selection cannot change during track publication"
+            "Group selection cannot change during publication"
         }
         state = persist(next)
     }

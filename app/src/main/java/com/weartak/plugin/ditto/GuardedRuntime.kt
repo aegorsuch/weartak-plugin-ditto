@@ -27,6 +27,7 @@ internal fun interface GuardedRuntimeFactory {
 
 internal interface GuardedRuntimeHandle {
     fun start(): Boolean
+    fun locallyReady(): Boolean = false
     fun stopWorkersAndJoin(): Boolean
     fun close(): Boolean
 }

@@ -58,10 +58,16 @@ class DittoNetworkMonitorTest {
             assertEquals(false to true, observations.last())
             monitor.onCapabilitiesChanged(cellular, capabilities(NetworkCapabilities.TRANSPORT_CELLULAR, true, false))
             assertEquals(false to false, observations.last())
+            val beforeReconcile = observations.size
+            monitor.reconcile()
+            assertEquals(beforeReconcile + 1, observations.size)
+            assertEquals(false to false, observations.last())
         } finally {
             monitor.close()
         }
         assertFalse(monitor in shadow.networkCallbacks)
+        assertTrue(monitor.awaitClosed())
+        assertThrows(IllegalStateException::class.java) { monitor.reconcile() }
         val count = observations.size
         monitor.onCapabilitiesChanged(wifi, wifiCaps)
         monitor.onLost(cellular)
@@ -192,6 +198,7 @@ class DittoNetworkMonitorTest {
             assertThrows(IllegalStateException::class.java) { monitor.close() }
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             assertTrue(monitor.isClosed())
+            assertFalse(monitor.awaitClosed())
             assertThrows(IllegalStateException::class.java) { monitor.close() }
             assertEquals(1, attempts.get())
             resume.countDown()

@@ -6,7 +6,6 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.util.Base64
-import java.util.zip.ZipFile
 import org.gradle.BuildAdapter
 import org.gradle.BuildResult
 import com.weartak.version.WearVersion
@@ -14,6 +13,7 @@ import com.weartak.version.WearVersion
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val releaseSigningVariableNames = listOf(
@@ -88,68 +88,11 @@ sdkFile.inputStream().use { input ->
 }
 val sdkHash = sdkDigest.digest().joinToString("") { "%02x".format(it) }
 val approvedSdkHashes = setOf(
-    "62773d58329e5e86fbf74354aa90244bf0718e9901ff40cc2e6be62a5dbaecf7",
-    "c593f20d0a8a4959f56dd4b37ccf207757e2bd75c31f6754ff4a2d1de1760051",
+    "1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80",
+    "a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16",
 )
 if (sdkHash !in approvedSdkHashes) {
     throw GradleException("WearTAK SDK AAR does not match the pinned combined SDK hash.")
-}
-
-val hostServicesSdkPath = providers.gradleProperty("weartakHostServicesSdkAar").orNull
-    ?: throw GradleException("Set -PweartakHostServicesSdkAar to the verified host-services SDK AAR.")
-val hostServicesSdkFile = file(hostServicesSdkPath)
-if (!File(hostServicesSdkPath).isAbsolute || !hostServicesSdkFile.isFile) {
-    throw GradleException("weartakHostServicesSdkAar must be an absolute path to an existing file.")
-}
-val approvedHostServicesSdkEntryHashes = mapOf(
-    "AndroidManifest.xml" to "2a76559914cc535daaa2f9f486351ff47f1436f5d2f11c86fc9c2985957d8caf",
-    "R.txt" to "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "classes.jar" to "b25660ef03cd2b4cfb5e1d530d8ca9f84e64c528e106cfd30da9a4280b718029",
-    "proguard.txt" to "0834f3b925448c7fca332d58dd50cbf73e30ba0199bfce3dd39a638a88f6b05d",
-    "META-INF/com/android/build/gradle/aar-metadata.properties" to
-        "9cc8517bbdf06d879f57a2cfd6f8c6914e48800d443421cd850971945f98e7b2",
-)
-ZipFile(hostServicesSdkFile).use { archive ->
-    val archiveEntries = archive.entries().asSequence()
-        .filterNot { it.isDirectory }
-        .toList()
-    if (archiveEntries.size != approvedHostServicesSdkEntryHashes.size) {
-        throw GradleException("Host-services SDK AAR contains unexpected entries.")
-    }
-    val actualEntries = archiveEntries
-        .associate { entry ->
-            val digest = MessageDigest.getInstance("SHA-256")
-            archive.getInputStream(entry).use { input ->
-                if (entry.name == "AndroidManifest.xml" || entry.name == "proguard.txt") {
-                    val canonicalText = input.readBytes().toString(Charsets.UTF_8)
-                        .replace("\r\n", "\n")
-                        .replace("\r", "\n")
-                    digest.update(canonicalText.toByteArray(Charsets.UTF_8))
-                } else {
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        digest.update(buffer, 0, count)
-                    }
-                }
-            }
-            entry.name to digest.digest().joinToString("") { "%02x".format(it) }
-        }
-    if (actualEntries != approvedHostServicesSdkEntryHashes) {
-        val differences = (actualEntries.keys + approvedHostServicesSdkEntryHashes.keys)
-            .distinct()
-            .sorted()
-            .filter { actualEntries[it] != approvedHostServicesSdkEntryHashes[it] }
-            .joinToString { name ->
-                val actual = actualEntries[name] ?: "missing"
-                val expected = approvedHostServicesSdkEntryHashes[name] ?: "absent"
-                "$name=$actual (expected $expected)"
-            }
-        throw GradleException(
-            "Host-services SDK AAR contents do not match the pinned core contract build: $differences",
-        )
-    }
 }
 
 val releaseKeystoreFile = if (releaseSigningConfigured) {
@@ -220,6 +163,7 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures {
         buildConfig = true
+        compose = true
     }
     testOptions { unitTests.isIncludeAndroidResources = true }
     signingConfigs {
@@ -263,10 +207,15 @@ val dittoTestFakeJar by tasks.registering(Jar::class) {
 
 dependencies {
     implementation(files(sdkFile))
-    implementation(files(hostServicesSdkFile))
     implementation("live.ditto:ditto:4.14.7")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
+    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.wear.compose:compose-material:1.4.0")
+    implementation("androidx.wear.compose:compose-foundation:1.4.0")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core:1.7.5")
     testCompileOnly("live.ditto:ditto:4.14.7")
     testRuntimeOnly(files(dittoTestFakeJar))
     testImplementation("junit:junit:4.13.2")

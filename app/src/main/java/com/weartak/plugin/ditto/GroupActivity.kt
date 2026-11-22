@@ -6,9 +6,13 @@ import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
+import android.system.ErrnoException
 import android.text.InputFilter
+import android.text.InputType
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -22,6 +26,7 @@ import com.weartak.plugin.ditto.group.COMMUNITY
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.util.concurrent.Executors
+import org.json.JSONException
 
 class GroupActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
@@ -34,6 +39,22 @@ class GroupActivity : Activity() {
     private lateinit var exportButton: Button
     private lateinit var meshToggle: Switch
     private lateinit var meshPermissionStatus: TextView
+    private lateinit var identityStatus: TextView
+    private lateinit var identityInput: EditText
+    private lateinit var communityButton: Button
+    private lateinit var customButton: Button
+    private lateinit var saveIdentityButton: Button
+    private lateinit var identityEnableStatus: TextView
+    private var identityView: PdlSettingsView? = null
+    internal var identitySettingsProvider: (() -> PdlOwnedSettings)? = null
+    private val identitySettings by lazy {
+        identitySettingsProvider?.invoke() ?: run {
+            val store = PdlMigrationStore.forApp(applicationContext).also {
+                it.initializeStandalone(BuildConfig.DITTO_COMMUNITY_IDENTITY)
+            }
+            PdlOwnedSettings.local({ store }, { BuildConfig.DITTO_COMMUNITY_IDENTITY })
+        }
+    }
     private val meshPermissionGate by lazy {
         MeshPermissionGate(DittoMeshPermissionProbe(applicationContext))
     }
@@ -57,6 +78,43 @@ class GroupActivity : Activity() {
         }
         content.addView(text(R.string.group_title).apply { textSize = 20f })
         content.addView(text(R.string.group_inactive_notice))
+        content.addView(text(R.string.identity_title).apply { textSize = 20f })
+        identityStatus = text(R.string.identity_loading)
+        content.addView(identityStatus)
+        communityButton = Button(this).apply {
+            setText(R.string.identity_use_community)
+            setOnClickListener { runIdentityOperation { selectCommunity() } }
+        }
+        content.addView(communityButton)
+        customButton = Button(this).apply {
+            setText(R.string.identity_use_custom)
+            setOnClickListener { runIdentityOperation { selectCustom() } }
+        }
+        content.addView(customButton)
+        identityInput = EditText(this).apply {
+            setHint(R.string.identity_custom_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_DONE
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            isSaveEnabled = false
+            filters = arrayOf(InputFilter.LengthFilter(
+                com.weartak.plugin.sdk.community.v1.CommunityIdentityContract.MAX_IDENTITY_LENGTH,
+            ))
+        }
+        content.addView(identityInput)
+        saveIdentityButton = Button(this).apply {
+            setText(R.string.identity_save_custom)
+            setOnClickListener {
+                val value = identityInput.text.toString()
+                identityInput.text.clear()
+                runIdentityOperation { saveCustom(value) }
+            }
+        }
+        content.addView(saveIdentityButton)
+        identityEnableStatus = text(R.string.identity_apply_next_start)
+        content.addView(identityEnableStatus)
+        setIdentityBusy(true)
         meshToggle = Switch(this).apply {
             setText(R.string.mesh_permission_opt_in)
             setOnCheckedChangeListener { _, checked ->
@@ -98,7 +156,61 @@ class GroupActivity : Activity() {
         }
         content.addView(exportButton)
         setContentView(ScrollView(this).apply { addView(content) })
+        runIdentityOperation { snapshot() }
         runOperation { Unit }
+    }
+
+    private fun runIdentityOperation(operation: PdlOwnedSettings.() -> PdlSettingsView) {
+        setIdentityBusy(true)
+        worker.execute {
+            try {
+                val value = identitySettings.operation()
+                onUi {
+                    identityView = value
+                    identityStatus.setText(when (value.identitySummarySource()) {
+                        IdentitySummary.Source.COMMUNITY -> R.string.identity_community
+                        IdentitySummary.Source.CUSTOM -> R.string.identity_custom
+                        IdentitySummary.Source.NONE -> R.string.identity_not_configured
+                    })
+                    identityEnableStatus.setText(R.string.identity_apply_next_start)
+                    setIdentityBusy(false)
+                }
+            } catch (_: IllegalArgumentException) {
+                onUi {
+                    identityStatus.setText(R.string.identity_invalid)
+                    setIdentityBusy(false)
+                }
+            } catch (_: GeneralSecurityException) {
+                identityUnavailable()
+            } catch (_: IOException) {
+                identityUnavailable()
+            } catch (_: ErrnoException) {
+                identityUnavailable()
+            } catch (_: JSONException) {
+                identityUnavailable()
+            } catch (_: SecurityException) {
+                identityUnavailable()
+            } catch (_: IllegalStateException) {
+                identityUnavailable()
+            } catch (error: RuntimeException) {
+                Log.w("DittoSettings", "Identity settings failed: ${error.javaClass.simpleName}")
+                identityUnavailable()
+            }
+        }
+    }
+
+    private fun identityUnavailable() = onUi {
+        identityView = null
+        identityStatus.setText(R.string.identity_unavailable)
+        setIdentityBusy(false)
+    }
+
+    private fun setIdentityBusy(busy: Boolean) {
+        val available = !busy && identityView != null
+        communityButton.isEnabled = available && identityView?.hasCommunity == true
+        customButton.isEnabled = available && identityView?.hasCustom == true
+        identityInput.isEnabled = available
+        saveIdentityButton.isEnabled = available
     }
 
     override fun onResume() {

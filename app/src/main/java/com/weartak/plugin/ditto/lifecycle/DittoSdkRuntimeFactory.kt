@@ -2,6 +2,7 @@
 package com.weartak.plugin.ditto.lifecycle
 
 import android.content.Context
+import com.weartak.plugin.ditto.document.PointAccessGate
 import live.ditto.Ditto
 import live.ditto.DittoDependencies
 import live.ditto.DittoIdentity
@@ -67,6 +68,7 @@ internal class DittoSdkRuntimeFactory(
 
     @Suppress("DEPRECATION")
     override fun create(): DittoSdkRuntimeHandle {
+        PointAccessGate.process.claimNative()
         provisioning.requireValidAt(System.currentTimeMillis())
         val dependencies = DefaultAndroidDittoDependencies(applicationContext)
         val identity = provisioning.createIdentity(dependencies)

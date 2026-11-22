@@ -21,10 +21,8 @@ class DittoPluginService : Service() {
             Log.w("DittoPlugin", "Binding rejected: ${transition.reason}")
             return null
         }
-        val registry = DittoOwnershipRegistry.get(applicationContext)
         return DittoPluginBinder(
-            this, lifecycle, communityControl = registry.replaceCommunityControl(applicationContext),
-            pliProfile = registry.pliProfile,
+            this, lifecycle,
         ).also { binder = it }
     }
 

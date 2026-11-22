@@ -6,6 +6,10 @@ import com.weartak.plugin.ditto.group.AtomicGroupBlobStore
 import com.weartak.plugin.ditto.group.GroupBlobStore
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -110,5 +114,75 @@ class AtomicRecoveryFenceTest {
         assertTrue(AtomicRecoveryFence(DurableRecoveryFence(prefs), storage).canBegin())
         failSync = true
         assertFalse(AtomicRecoveryFence(DurableRecoveryFence(prefs), storage).canBegin())
+    }
+
+    @Test
+    fun `settings gate retains persistent dirty fence after uncertain write`() {
+        val prefs = prefs()
+        assertTrue(prefs.edit().putString("runtime_ownership_state", "clean").commit())
+        val storage = Storage("clean".toByteArray())
+        val fence = AtomicRecoveryFence(DurableRecoveryFence(prefs), storage)
+        val gate = PdlSettingsRecoveryGate(fence) { it() }
+        assertThrows(IllegalArgumentException::class.java) {
+            gate.access { throw IllegalArgumentException("pre-write validation") }
+        }
+        assertTrue(fence.canBegin())
+        assertThrows(IOException::class.java) {
+            gate.access { commit ->
+                commit { throw IOException("uncertain persistence") }
+            }
+        }
+        assertFalse(fence.canBegin())
+        assertFalse(AtomicRecoveryFence(DurableRecoveryFence(prefs), storage).canBegin())
+    }
+
+    @Test
+    fun `settings write excludes runtime dirty admission`() {
+        val prefs = prefs()
+        assertTrue(prefs.edit().putString("runtime_ownership_state", "clean").commit())
+        val fence = AtomicRecoveryFence(DurableRecoveryFence(prefs), Storage("clean".toByteArray()))
+        val gate = PdlSettingsRecoveryGate(fence) { it() }
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val threads = Executors.newFixedThreadPool(2)
+        try {
+            val settings = threads.submit {
+                gate.access { commit ->
+                    commit {
+                        entered.countDown()
+                        check(release.await(5, TimeUnit.SECONDS))
+                    }
+                }
+
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val runtime = threads.submit<Boolean> { fence.markDirty() }
+            assertThrows(TimeoutException::class.java) { runtime.get(100, TimeUnit.MILLISECONDS) }
+            release.countDown()
+            settings.get(5, TimeUnit.SECONDS)
+            assertTrue(runtime.get(5, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            threads.shutdown()
+        }
+    }
+
+    @Test
+    fun `binding and commit callbacks cannot run after their guarded operation`() {
+        val prefs = prefs()
+        assertTrue(prefs.edit().putString("runtime_ownership_state", "clean").commit())
+        val fence = AtomicRecoveryFence(DurableRecoveryFence(prefs), Storage("clean".toByteArray()))
+        lateinit var delayedBinding: () -> Unit
+        val missing = PdlSettingsRecoveryGate(fence) { delayedBinding = it }
+        assertThrows(IllegalStateException::class.java) { missing.access {} }
+        assertThrows(IllegalStateException::class.java) { delayedBinding() }
+
+        lateinit var delayedCommit: PdlSettingsCommit
+        val gate = PdlSettingsRecoveryGate(fence) { it() }
+        gate.access { delayedCommit = it }
+        var wrote = false
+        assertThrows(IllegalStateException::class.java) { delayedCommit { wrote = true } }
+        assertFalse(wrote)
+        assertTrue(fence.canBegin())
     }
 }

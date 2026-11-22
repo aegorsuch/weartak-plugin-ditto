@@ -24,10 +24,15 @@
 
     <application
         android:allowBackup="false"
-        android:label="WearTAK Ditto (development)">
+        android:label="@string/app_name">
         <meta-data
             android:name="com.google.android.wearable.standalone"
             android:value="true" />
+        <activity
+            android:name=".DittoIdentityActivity"
+            android:enabled="false"
+            android:exported="false"
+            android:permission="com.weartak.plugin.permission.BIND_PLUGIN" />
         <activity
             android:name=".GroupActivity"
             android:exported="true"

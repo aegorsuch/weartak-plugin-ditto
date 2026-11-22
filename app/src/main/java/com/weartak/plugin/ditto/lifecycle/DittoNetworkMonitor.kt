@@ -93,6 +93,21 @@ internal class DittoNetworkMonitor(
         check(!failed) { "Network transport update failed" }
     }
 
+    fun isRunningHealthy(): Boolean = lock.withLock {
+        registered && !closed.get() && !failed
+    }
+
+    fun reconcile() = lock.withLock {
+        check(registered && !closed.get() && !failed) { "Network monitor unavailable" }
+        try {
+            publish()
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            failed = true
+            throw error
+        }
+    }
+
     override fun close() {
         closed.set(true)
         val locked = try {
@@ -124,6 +139,28 @@ internal class DittoNetworkMonitor(
             }
             networks.clear()
             unregisterExecutor.shutdown()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun awaitClosed(): Boolean {
+        val terminated = try {
+            unregisterExecutor.awaitTermination(closeTimeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!terminated) return false
+        val locked = try {
+            lock.tryLock(closeTimeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!locked) return false
+        return try {
+            closed.get() && !registered
         } finally {
             lock.unlock()
         }

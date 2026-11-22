@@ -13,11 +13,19 @@ internal class PointRecordStore(
     private val maxBytes: Int,
     private val maxRecordBytes: Int,
     private val validate: (String, JSONObject) -> Unit,
+    private val poison: () -> Unit,
+    private val changed: () -> Unit,
 ) {
     private val records = mutableMapOf<String, String>()
     private var failedKey: String? = null
 
     init {
+        reload()
+    }
+
+    fun reload() {
+        check(failedKey == null) { "Unacknowledged point state requires recovery" }
+        records.clear()
         preferences.all.forEach { (key, value) ->
             check(value is String) { "Invalid point storage value" }
             records[key] = value
@@ -32,9 +40,17 @@ internal class PointRecordStore(
     val size: Int get() = records.size
     fun keys(): List<String> = records.keys.toList()
     fun contains(key: String): Boolean = records.containsKey(key)
-    fun read(key: String): JSONObject? = records[key]?.let { parse(it) }
+    fun snapshot(): Map<String, String> {
+        check(failedKey == null) { "Unacknowledged point state requires recovery" }
+        return records.toMap()
+    }
+    fun read(key: String): JSONObject? {
+        check(failedKey == null) { "Unacknowledged point state requires recovery" }
+        return records[key]?.let { parse(it) }
+    }
 
     fun save(key: String, record: JSONObject) {
+        check(failedKey == null) { "Unacknowledged point state requires recovery" }
         val value = record.toString()
         validateRecord(key, value)
         val bytes = value.toByteArray(Charsets.UTF_8).size
@@ -42,17 +58,20 @@ internal class PointRecordStore(
         val total = records.values.sumOf { it.toByteArray(Charsets.UTF_8).size.toLong() }
         check(key in records || records.size < maxEntries) { "Point storage entry capacity reached" }
         check(total - oldSize + bytes <= maxBytes) { "Point storage byte capacity reached" }
-        failedKey?.let { failed ->
-            val repair = preferences.edit()
-            records[failed]?.let { repair.putString(failed, it) } ?: repair.remove(failed)
-            check(repair.commit()) { "Could not repair unacknowledged point state" }
-            failedKey = null
-        }
-        if (!preferences.edit().putString(key, value).commit()) {
+        val saved = try {
+            preferences.edit().putString(key, value).commit()
+        } catch (error: RuntimeException) {
             failedKey = key
+            poison()
+            throw error
+        }
+        if (!saved) {
+            failedKey = key
+            poison()
             throw IllegalStateException("Could not persist point state")
         }
         records[key] = value
+        changed()
     }
 
     private fun validateRecord(key: String, value: String) {

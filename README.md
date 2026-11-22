@@ -2,16 +2,17 @@
 
 ## Purpose and Capabilities
 
-Development-only Wear OS plugin scaffold for a future Ditto extraction. It bundles the
-licensed Ditto Android SDK but **does not initialize or start Ditto, or provide mesh,
-CoT, chat, data exchange, or provisioning**. A plugin-owned watch screen provides local
-group controls; the runtime remains unavailable.
+Standalone Wear OS plugin source for the Ditto extraction. When configured with its
+plugin-owned COMMUNITY identity or a custom PDL in settings and connected to a
+compatible authenticated host, it provisions and starts its own Ditto runtime. It
+routes PLI, chat, alerts, and marker CoT over `ditto-v1`, with point changes recorded
+in plugin-owned storage.
 
 The watch is standalone; the ATAK Companion plugin is not required.
 
 ## Status
 
-Not deployable. The user-selected application ID is `com.weartak.plugin.ditto`.
+Not device-validated. The user-selected application ID is `com.weartak.plugin.ditto`.
 Release builds are non-debuggable. Local builds without all authorized CI signing
 inputs are intentionally unsigned and cannot be installed. Debug builds use the
 standard local Android debug key. Host permission grants and device integration remain
@@ -19,44 +20,18 @@ unverified; do not use the debug signer for a release trial.
 The earlier `com.weartak.plugin.ditto.dev` package is a different Android application
 and cannot be updated in place by this package.
 
-The user intends to reuse the existing Ditto community identity. Its scope and secure
-provisioning path for this separate package remain unverified. No identity or PDL is
-included or loaded, and the runtime stays disabled until provisioning and safe ownership
-handoff are implemented.
+The plugin consumes pinned public WearTAK plugin SDK contracts. Startup requires
+plugin-only v1 plus Transport v1 and Point v1 controls in authenticated host extras;
+older hosts fail closed. The separate package owns encrypted PDL selection and
+storage; users can select the embedded COMMUNITY PDL or enter a custom PDL in external
+settings. Identity changes apply on the next host start, while the host controls
+whether the runtime runs. The plugin does not import host identity, transfer Ditto
+history, or perform a live core/plugin cutover. The host release must remove its
+bundled Ditto engine before this plugin runtime is enabled. Earlier ownership,
+migration, hydration, and retirement implementations remain inactive.
 
-The plugin consumes Community contract v1 from the [WearTAK host-services SDK
-module](https://git.tak.gov/core/weartak-core/wearos-tak-civ/-/tree/cbe74590547bab276e6afa0ae3904cc37fcf1507/weartak-plugin-host-services-sdk)
-at core commit `cbe74590547bab276e6afa0ae3904cc37fcf1507`; source and license notices
-remain in core, and no SDK binary is vendored. CI fetches the pinned SDK module and
-version catalog using the scoped job token, builds its release AAR with Gradle 8.14.5,
-and checks its contents against pinned SHA-256 digests before use. Synthetic tests
-exercise SDK-generated Binder responses, bounded retries and stale-session fencing.
-Production reads remain disabled, and the client does not retain or deliver an
-identity. Capability discovery is not provisioning or proof of host process identity,
-exclusive runtime ownership, or a safe handoff. Ownership and recovery fencing,
-migration and device validation remain required.
-
-Tracker host authentication has a local prerequisite check for Android 12 (API 31)
-and later: the Binder caller's UID must belong exclusively to
-`com.tak.weartak_tracker` and match its current release signing certificate. The
-SDK-backed discovery adapter reports v1 as unavailable with no ownership
-interface. The ownership bridge contains lease, caller, death, quiescence and cleanup
-fencing, but has no production runtime adapter and cannot grant a lease. Proven
-shutdown, shared ownership with the Wear OS runtime, provisioning, and a complete
-host-neutral runtime endpoint remain necessary before activation. The explicit
-Tracker service is declared disabled and non-exported;
-platform validation of its separate signature-level permission is required
-before exposing it. Android 11
-(API 30) keeps Tracker's bundled Ditto. The existing Wear OS endpoint is unchanged.
-Ownership state survives service recreation within the plugin process, but not
-process death. Hosts must retain the fence after process death or uncertain teardown;
-durable recovery must be established before enabling the endpoint.
-
-A future runtime endpoint must report `OK` plus `STOPPED` only after all native
-transport workers have terminated and `Ditto.close()` has succeeded. If teardown
-cannot be proven, it must report an error or uncertainty, and the host must keep
-the ownership fence rather than restart its bundled engine. A lease release alone
-is not proof of native teardown.
+The legacy Tracker endpoint remains disabled and non-exported. It is not part of the
+Wear OS plugin-only startup path.
 
 ## Point of Contacts
 
@@ -70,7 +45,7 @@ multicast permissions. No custom listener or server is declared.
 ## Equipment Required
 
 Development requires JDK 17, Android SDK platforms 34 and 35, Gradle 8.14.5, and
-verified combined WearTAK plugin SDK and host-services SDK AARs. A compatible Wear OS
+verified combined WearTAK plugin SDK AAR. A compatible Wear OS
 watch is required for eventual device validation.
 
 ## Equipment Supported
@@ -83,13 +58,10 @@ per variant; CI artifact paths and release signing checks are unchanged.
 
 ## Compilation
 
-The SDK AARs are not included. On Windows, the following obtains only the required
-tracked build inputs from canonical core commits
-`00290203f9a6bb09870c53f2cdac0e110ed88125` and
-`cbe74590547bab276e6afa0ae3904cc37fcf1507` into a temporary directory, then builds
-both SDKs. It requires read access to
+The SDK AAR is not included. On Windows, the following obtains pinned core build
+inputs into a temporary directory and builds the combined SDK. It requires read access to
 [TAK.gov core](https://git.tak.gov/core/weartak-core/wearos-tak-civ),
-[GitHub SDK source](https://github.com/aegorsuch/weartak-plugin-sdk), Git, Python 3,
+[TAK.gov SDK source](https://git.tak.gov/weartak-plugins/weartak-plugin-sdk), Git, Python 3,
 JDK 17, Gradle 8.14.5, Android SDK platforms 34 and 35, and `ANDROID_HOME` pointing to the Android SDK.
 Gradle and Maven dependencies may require network access. Configure Git credentials
 beforehand; do not put credentials in commands or this repository. Run from this
@@ -108,10 +80,13 @@ $root = Join-Path $env:TEMP ('wtd-sdk-' + [guid]::NewGuid().ToString('N').Substr
 if (Test-Path $root) { throw 'Temporary directory already exists.' }
 New-Item -ItemType Directory -Path $root | Out-Null
 $env:GIT_TERMINAL_PROMPT = '0'
-$commit = '00290203f9a6bb09870c53f2cdac0e110ed88125'
+$commit = '86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3'
 Invoke-CheckedGit -C $root init --quiet
 Invoke-CheckedGit -C $root remote add origin 'https://git.tak.gov/core/weartak-core/wearos-tak-civ.git'
-Invoke-CheckedGit -C $root fetch --quiet --depth=1 --filter=blob:none origin $commit
+Invoke-CheckedGit -C $root fetch --quiet --depth=1 origin $commit
+if ((& git -C $root rev-parse "$commit^{tree}") -ne 'b73301802e4031ffe5fcae7429775e77a295bb5b') {
+    throw 'Unexpected core tree.'
+}
 $objects = @(
     'ci/build_plugin_sdk.py',
     'ci/plugin-sdk.json',
@@ -122,31 +97,21 @@ $objects = @(
 foreach ($object in $objects) { Invoke-CheckedGit -C $root cat-file -e "${commit}:$object" }
 Invoke-CheckedGit -c core.autocrlf=false -C $root checkout $commit -- `
     'ci\build_plugin_sdk.py' 'ci\plugin-sdk.json' 'ci\plugin-sdk-transport'
+Copy-Item 'ci\plugin-sdk.json' (Join-Path $root 'ci\plugin-sdk.json')
 Push-Location $root
 try {
     python .\ci\build_plugin_sdk.py
     if ($LASTEXITCODE -ne 0) { throw 'SDK build failed.' }
 } finally { Pop-Location }
-$aar = Join-Path $root '.gradle\sdk\86bdc8b04797-a818af15b332\build\outputs\aar\weartak-plugin-sdk-release.aar'
-if ((Get-FileHash $aar -Algorithm SHA256).Hash -ne '6ec84b18e1c8ac6b4be727083c4ea7a572150b521384270212434c239e5a1e0b') {
+$aar = Join-Path $root '.gradle\sdk\6f295be6ba52-a818af15b332\build\outputs\aar\weartak-plugin-sdk-release.aar'
+if ((Get-FileHash $aar -Algorithm SHA256).Hash -ne '1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80') {
     throw 'Unexpected SDK AAR hash.'
 }
-$hostCommit = 'cbe74590547bab276e6afa0ae3904cc37fcf1507'
-Invoke-CheckedGit -C $root fetch --quiet --depth=1 --filter=blob:none origin $hostCommit
-foreach ($object in @('gradle/libs.versions.toml', 'weartak-plugin-host-services-sdk')) {
-    Invoke-CheckedGit -C $root cat-file -e "${hostCommit}:$object"
-}
-Invoke-CheckedGit -c core.autocrlf=false -C $root checkout $hostCommit -- `
-    'gradle\libs.versions.toml' 'weartak-plugin-host-services-sdk'
-$hostServicesSdkAar = Join-Path $root 'weartak-plugin-host-services-sdk\build\outputs\aar\weartak-plugin-host-services-sdk-release.aar'
-gradle -p (Join-Path $root 'weartak-plugin-host-services-sdk') assembleRelease `
-    --no-daemon --max-workers=2 '-Pkotlin.compiler.execution.strategy=in-process' --console=plain
-if ($LASTEXITCODE -ne 0) { throw 'Host-services SDK build failed.' }
 gradle :app:assembleDebug :app:testDebugUnitTest :app:assembleRelease :app:testReleaseUnitTest `
     :app:verifyReleaseSigning `
     --offline --no-daemon --max-workers=2 `
     '-Pkotlin.compiler.execution.strategy=in-process' `
-    "-PweartakPluginSdkAar=$aar" "-PweartakHostServicesSdkAar=$hostServicesSdkAar" --console=plain
+    "-PweartakPluginSdkAar=$aar" --console=plain
 if ($LASTEXITCODE -ne 0) { throw 'Plugin build or tests failed.' }
 ```
 
@@ -173,23 +138,23 @@ visibility for packages advertising `com.weartak.plugin.action.PLUGIN_SERVICE`.
 This lets the signer check inspect the permission owner when it also advertises that
 service action, without requesting `QUERY_ALL_PACKAGES`.
 
-The [core builder](https://git.tak.gov/core/weartak-core/wearos-tak-civ/-/blob/00290203f9a6bb09870c53f2cdac0e110ed88125/ci/build_plugin_sdk.py)
-verifies SDK commit `86bdc8b04797c2cf6caa30e78e796abac1c2a330`, tree
-`a03d33bc077d81f80cdb53b04ea75e18cf0200a1`, overlay archive SHA-256
+The [core builder](https://git.tak.gov/core/weartak-core/wearos-tak-civ/-/blob/86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3/ci/build_plugin_sdk.py)
+uses this repository's SDK pin, commit `6f295be6ba52fd4e4d67d1cc3813ca22608f087c`, tree
+`0a88e7016ba1bce9b2c35c4d6e446cbc615fa630`, overlay archive SHA-256
 `a51f54fbfc1c95a9583ac97daeec2f957fb42de87d27a9bbd823597184033ffd`, overlay
 inventory SHA-256 `a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6`,
 and the resulting AAR. The plugin also accepts the independently pinned Linux AAR
-hash `8f911b81ac85e691ad182097fe0ef0f00ffa0d2da3442d3d2f03c5ec2529184f`;
-Linux build steps have not been verified here. Use a short temporary path if Windows
+hash `a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16`.
+Both platform hashes were verified in [TAK.gov CI](https://git.tak.gov/weartak-plugins/weartak-plugin-sdk/-/pipelines/1878737).
+Use a short temporary path if Windows
 AIDL exceeds path limits. The offline plugin command requires cached dependencies;
 Robolectric may separately require its Android test runtime cache or network access.
 Do not commit the AAR, vendor binaries, credentials, signing keys, Ditto identity, or PDL.
 
 TAK.gov CI runs a debug build and debug/release unit tests on branch,
 merge-request, and tag pipelines without production signing credentials. It builds
-both SDK AARs from pinned core inputs, including host-services SDK commit
-`cbe74590547bab276e6afa0ae3904cc37fcf1507`, using `CI_JOB_TOKEN`; the core project
-must allow this plugin project in its job-token scope. CI downloads the official Gradle
+the combined SDK from pinned core and SDK sources using `CI_JOB_TOKEN`; both projects
+must allow this plugin project in their job-token scopes. CI downloads the official Gradle
 8.14.5 binary distribution and checks its SHA-256 against the
 [Gradle-published checksum](https://services.gradle.org/distributions/gradle-8.14.5-bin.zip.sha256).
 It seeds the pinned SDK wrapper's isolated cache with the verified distribution and
@@ -201,51 +166,35 @@ Keep these variables protected and masked, and do not leave wildcard-scoped copi
 inherited by test jobs. It publishes a seven-day, developer-accessible CI artifact
 only after `:app:verifyReleaseSigning` accepts the canonical certificate.
 It does not create a GitLab release or publish to a mirror. Pipelines other than
-protected default-branch pushes do not produce signed APKs. The artifact remains a
-local subgroup UI trial build; Ditto runtime and mesh remain unavailable.
+protected default-branch pushes do not produce signed APKs. The artifact is not
+device-validated. Runtime starts only with the configured plugin-owned PDL and
+authenticated plugin-only/Transport/Point host contracts; the host must remove
+its bundled engine before enabling plugin startup.
 
-The current source reports a disconnected Ditto route with "Runtime unavailable" to
-compatible authenticated hosts, which can list it in icon-priority settings. There is
-no connectivity toggle or connected icon while the runtime is unavailable; hosts
-without route-status support show no route. A previously built artifact does not
-necessarily include this source change.
+The source starts plugin-owned Ditto only after authenticated initialization and
+plugin-only/Transport/Point contract negotiation. Missing PDL or host contracts leave
+the route unavailable. Generic CoT callbacks report local channel submission only;
+they do not guarantee peer delivery. A previously built artifact may not include
+these source changes.
 
 ## Developer Notes
 
-The core baseline uses Ditto `4.14.6`. The plugin includes Ditto `4.14.7` as a
-production dependency, and the APK packages the SDK-backed runtime handle plus
-`app/src/main/assets/licenses/ditto-binary-license.txt`. The production binder uses a
-fail-closed runtime owner with no factory and a closed activation gate, so it creates no
-Ditto instance, reads no identity, configures no transport, and publishes no data.
+The core baseline uses Ditto `4.14.6`; the plugin bundles Ditto `4.14.7` and
+`app/src/main/assets/licenses/ditto-binary-license.txt`. Production startup creates
+the plugin-owned engine from configured PDL, initializes transport, starts sync, and
+registers generic CoT plus point egress. Local restart requires transport worker drain
+and proven SDK shutdown; host-retirement or migration receipts are not used. If any
+native call or worker shutdown remains uncertain, startup stays fenced.
 The SDK-declared mesh and network permissions remain in the merged app manifest.
-The group screen has an explicit permission opt-in and requests only permissions
-reported missing by Ditto 4.14.7; grants and revocations are rechecked after the
-permission result and on resume. This is permission handling only: no Ditto instance
-or sync starts, and runtime identity/ownership gates remain closed. The SDK-backed
-handle is compiled against Ditto `4.14.7`; unit tests exclude the vendor artifact at
-runtime and use only a synthetic test double. Device installation, SDK class loading,
-permission UX and radio behavior have not been verified. Core retains its existing
-Ditto runtime.
-The existing host SDK provides lifecycle, generic CoT/chat transport, route status,
-and hosted UI. It does not provide a native Ditto document/store,
-point-ledger, PDL migration, or host-owned mesh-runtime contract.
+The group screen has explicit permission opt-in and requests only permissions reported
+missing by Ditto 4.14.7. Device installation, SDK class loading, permission UX, and
+radio behavior remain unverified. Core retains its Ditto runtime until its separate
+update removes it.
 
 The SDK-backed factory requires explicit SharedKey provisioning and uses the public
-identity-based constructor supported by Ditto `4.14.7`. That API derives configuration
-from the identity; exact parity with the core's database and connect settings remains
-unverified, so the factory is not wired into the production binder. Its handle delegates
-`stopSync()` and `close()` only for an explicitly supplied Ditto instance; the service
-supplies none. Each cleanup request is recorded before calling the SDK and is never
-repeated, including after an error. The result records local call outcomes only; it is
-not proof of quiescence or permission to hand off ownership. This is not an exclusive
-ownership lock. Exception details are not logged. The production binder has no identity
-source, transport registration, or radio startup. It does not close core's monitors,
-workers, observers, subscriptions or instance: those objects and their host ownership
-contracts do not exist here. Synthetic tests exercise local controller behavior, not SDK
-or network behavior.
-Keep real initialization, synchronization, identity reads, and publication disabled
-until authenticated exclusive ownership, provisioning/migration, and crash recovery
-are verified.
+identity-based constructor in Ditto `4.14.7`. Exact parity with core's database and
+connect settings remains unverified. The PDL is a protected build input; never log or
+commit it. The plugin does not read identity or history from the host.
 
 An unwired power policy mirrors core's off-wrist, low-battery, sleep and power-save
 suppression, charging and alert overrides, and 60-second alert grace. Its inputs are
@@ -328,12 +277,10 @@ expired records can be pruned; a full unexpired journal rejects the new record
 without consuming its admission. The encrypted file is capped at 2 MiB.
 This API has no receiver caller and cannot establish delivery.
 
-This is not yet private communication: no transport, subscription, receiver,
-delivery, cache, point ledger, outbox, or ownership handoff is wired. The local
-replay journal is disconnected; future runtime integration must scope connected
-pending or replay state by group or reject switching while state is pending, and
-must verify the prepared scope/generation immediately before transport release.
-No local encoding or decryption marks data as delivered.
+The plugin runtime uses the COMMUNITY profile for live CoT/chat/alert traffic and
+its local point ledger. Private-group transport, receiver, replay journal, cache,
+outbox, and member-level delivery are not wired. No local encoding or decryption
+marks data as delivered.
 Existing public encoders remain independently callable and must be gated by the
 eventual dispatcher before runtime activation; pending state must be isolated or
 group switching rejected. Encrypted state has no rollback protection. Encryption
@@ -342,11 +289,11 @@ impersonation, or provide per-member revocation. TAK, SITX, multicast and
 Companion routes remain independent and are not disabled or made private by this
 plugin selection.
 
-Isolated, currently unwired v2 Ditto-to-CoT decoders validate and convert PLI,
-marker, emergency, and inbound native/extended chat documents. They reject malformed,
-oversized, and sensitive enrollment payloads. An unwired outbound chat encoder
-maps caller-supplied, privacy-filtered GeoChat and peer identity to native v2
-fields and validates the resulting document; it neither sends nor provisions.
+The active v2 Ditto-to-CoT decoders validate and convert PLI, marker, emergency,
+and native/extended chat documents. They reject malformed, oversized, and sensitive
+enrollment payloads. The active COMMUNITY runtime writes outbound chat and alerts
+through the existing v2 document model; neither path transfers host identity or
+provisions from host state.
 It rejects ambiguous structure, malformed or oversized XML, and sensitive
 enrollment commands, including in envelope fields. Extended chat also rejects
 conflicting callsign or parent values between its envelope and detail; core does
@@ -363,25 +310,21 @@ assuming trusted state. As in core, a persistence failure after delivery can
 still cause redelivery. Safe integration requires an explicit delivery and
 durable-storage contract. Retention also requires persisted attempt ordering and
 exclusive subscription ownership before SDK eviction.
-Recipient delivery, mesh, and end-to-end interoperability are not implemented.
-An unwired mapitem/alert encoder maps explicit, privacy-filtered host inputs to
-core aliases. It validates the common v2/CoT envelope, restricts mapitem types to markers
-and routes and alert types to core emergency types, and does not encode generic
-deletions as tombstones. Unlike core's raw extraction it rejects blank or
-unsafe fields and requires explicit peer and author inputs. It does not verify
-type-specific detail semantics, authorization, point ownership, routing, or
-delivery; future marker writes must use the local owner ledger and retain
-pending tombstones. Returned documents contain sensitive data and must not be logged.
+Recipient delivery, peer delivery, and end-to-end interoperability are not guaranteed.
+The mapitem/alert model validates the common v2/CoT envelope and supported types.
+Marker upserts and clears use the plugin's local owner ledger and retain pending
+tombstones. Returned documents contain sensitive data and must not be logged.
 Isolated point ledgers preserve owner/revision watermarks and pending tombstones;
 point ingress accepts only decoded, validated point objects.
-they are not connected to the service or migrated from core. Shared-key writer
-ownership is an application rule, not a cryptographic signature. Local ledger changes expose a coroutine state flow and generation counter.
-An unwired retry job uses the local ledger, core's backoff and an explicit
-caller-supplied allowed flow. Cancellation stops pending timers but does not
-prove that an in-flight write stopped; a future integration must serialize and
-recheck actual ownership and write authorization. Each ledger
-requires an exclusively owned preferences file and a single active instance;
-handoff and migration of core's ledgers and separate replay journal are not implemented.
+The active COMMUNITY runtime connects its local point ledger; it does not migrate
+records from core. Shared-key writer ownership is an application rule, not a
+cryptographic signature. Local ledger changes expose a coroutine state flow and
+generation counter. A recorded native attempt with an unknown outcome
+blocks further same-point writes rather than retrying blindly. Legacy pending
+records without local pre-dispatch provenance are also fenced. Imported
+pre-dispatch claims remain inactive. Cancellation does not prove that an in-flight
+write stopped. Each ledger requires an exclusively owned preferences file and a
+single active instance; core ledger migration is not part of this release path.
 Local point documents are stored in private app preferences, not encrypted by
 these classes; future integration must assess storage and deletion requirements.
 An unwired track publication gate mirrors core's heartbeat, movement and
@@ -406,21 +349,18 @@ than replacing matching text inside comments or CDATA. Expiry is a shallow copy
 of a trusted track and requires a caller-supplied valid current time. Neither
 helper constructs host-owned detail or migrates/publishes tracks. Unlike core,
 expiry rejects zero, negative, and unrepresentable timestamps.
-Core and a future plugin can both receive generic outbound chat, markers, and
-emergencies; avoid registering plugin transport until runtime ownership and
-handoff prevent duplicate publication.
+The host must remove its bundled Ditto engine before enabling the plugin runtime,
+preventing duplicate core/plugin publication.
 
 The separate Android package does not inherit core's permission grants or DataStore
-configuration. Before any runtime can be enabled, establish secure community identity
-and PDL provisioning/migration, validate package-scoped permission UX on device,
-define host contracts, and verify lifecycle ownership. No placeholder credentials or
-default PDL are provided.
+configuration. Provisioning is plugin-owned and requires configured PDL; no placeholder
+credentials or default PDL are provided. Host permission grants, lifecycle ordering,
+and device behavior still need validation.
 
 The service action and signature-level bind permission follow the
 [WearTAK plugin template](https://git.tak.gov/weartak-plugins/weartak-plugin-template)
-at commit `a4af9f1b9bd015310743a6b0aef4bb0b24d65bf6`. A host connection alone
-does not mean Ditto is available. Service startup deliberately leaves the SDK lifecycle
-outside `RUNNING`; only the local group selection can be changed through settings.
+at commit `a4af9f1b9bd015310743a6b0aef4bb0b24d65bf6`. A host connection alone does not mean Ditto is available. Runtime status remains
+unavailable until authenticated host negotiation and plugin startup complete.
 
 Initialization checks the Binder caller UID against the claimed UID and package,
 requires that package to hold the bind permission and share the plugin's signing
@@ -436,8 +376,11 @@ as Binder callers. These checks do not prove host process identity, exclusive
 ownership, provisioning, or shutdown. Android package visibility, permission grants, activity launch and picker behavior,
 signing lineage, real host handshake order and reconnect behavior need device
 validation; different debug/production keys can prevent launch, binding or initialization.
-The session is UID/package-scoped, not process-scoped: host process death or restart
-alone is not detected, and there is no Binder death-linked ownership lease.
+Plugin-only startup links host control, transport and point Binder endpoints to death.
+Death of any endpoint fences callbacks and closes the local runtime; the host must
+reinitialize after cleanup succeeds. This lifecycle does not establish a cross-app
+ownership lease or prove shutdown of the host's bundled engine, so the host must remove
+that engine before enabling plugin startup.
 The coordinating core session verified current `PluginConnection.initialize` ordering:
 `getPluginInfo`, `getApiVersion`, `initializePluginV2` or `initializePluginV3`
 (with the host package and process UID), `registerHostCallback`, `startPlugin`,

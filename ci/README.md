@@ -44,18 +44,19 @@ if ($LASTEXITCODE -eq 0) { java -cp .gradle\version-tests WearVersionTest }
 ## Pinned plugin SDK
 
 `prepare_pinned_plugin_sdk.sh` fetches core commit
-`86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3` and builds its pinned combined
-SDK and host-services SDK. It verifies platform SDK hashes and host contract
-classes before publishing either AAR. On Linux, the core builder normalizes
-supported ZIP file modes before enforcing the unchanged full SDK hash. The core
-builder restricts the job token to the SDK fetch and clears it before SDK
-checkout and Gradle; this wrapper also keeps it out of core checkout and host
-Gradle. Failed preparation removes both outputs and temporary inputs.
+`86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3`, verifies its tree, and builds
+the combined SDK using this repository's `plugin-sdk.json` pin. The core builder
+verifies the SDK source tree, overlay and platform AAR hash. On Linux it normalizes
+supported ZIP file modes before enforcing the full SDK hash. The core builder
+restricts the job token to the SDK fetch and clears it before SDK checkout and
+Gradle; this wrapper also keeps it out of core checkout. Failed preparation removes
+the output and temporary inputs. The separate host-services AAR must not be added:
+its ownership classes are included in the combined SDK.
 
-Run the isolated transition checks with verified Linux SDK and host AARs:
+Run the isolated transition checks with a verified SDK AAR:
 
 ```sh
-sh ci/test_sdk_transition_fake.sh /absolute/path/to/linux-sdk.aar /absolute/path/to/host-sdk.aar
+sh ci/test_sdk_transition_fake.sh /absolute/path/to/sdk.aar
 ```
 
 These checks use synthetic credentials and do not establish live CI access.
@@ -63,11 +64,17 @@ These checks use synthetic credentials and do not establish live CI access.
 ## Release readiness
 
 The protected signed build requires `DITTO_COMMUNITY_IDENTITY`, matching core's
-Community PDL input. The build embeds this value in `BuildConfig` and the APK:
-it can be recovered from the APK. The runtime does not yet use this input, and
-custom PDL selection and migration are not implemented. Unsigned CI tests clear
-the variable before building. Configure the protected, masked CI variable separately;
-do not commit its value or print it in job logs.
+Community PDL input. The signed job consumes it as a GitLab CI environment
+variable, checks that it is present, and embeds it in `BuildConfig` and the APK.
+The plugin runtime uses this plugin-owned PDL; it does not read identity from the
+host. Anyone with the APK can recover the embedded value, so masking protects logs
+and CI configuration only, not the credential from APK recipients. Configure the
+variable as protected and masked in project CI settings; repository source cannot
+verify that project-level setting or whether a value is currently configured.
+Unsigned CI tests clear the variable before building. Users can select the embedded
+COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encrypted
+and apply on the next host start. Migration remains inactive. Do not commit the value
+or print it in job logs.
 
 This consumer is not production-ready merely because canonical version resolution
 works. The current TAK.gov default is `main`.

@@ -5,6 +5,9 @@ import android.content.SharedPreferences
 import com.weartak.plugin.ditto.track.DittoTrackPublicationGate
 import java.io.IOException
 import java.util.UUID
+import live.ditto.DittoDocumentId
+import live.ditto.DittoWriteTransactionResult
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,6 +18,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class DittoDocumentFlowTest {
+    private val pointAccess = PointAccessGate()
     private val now = 1_700_000_000_000L
 
     private fun preferences(): SharedPreferences = RuntimeEnvironment.getApplication()
@@ -68,20 +72,15 @@ class DittoDocumentFlowTest {
     }
 
     @Test
-    fun `encoded point publication and tombstone survive failures and simulated restarts`() {
+    fun `encoded point publication and pending tombstone survive ledger replacement`() {
         val localPrefs = preferences()
         val remotePrefs = preferences()
-        var local = DittoPointLedger(localPrefs)
+        var local = DittoPointLedger(localPrefs, pointAccess)
         val encoded = DittoMapDocument.encode(pointInput())
         local.created("synthetic-point", "synthetic-author")
-        assertThrows(IOException::class.java) {
-            local.publish(encoded) { throw IOException("synthetic write failure") }
-        }
-        assertTrue(local.hasPending())
-
         val writes = mutableListOf<Map<String, Any?>>()
-        local = DittoPointLedger(localPrefs)
-        local.retry(writes::add) { throw it }
+        local.publish(encoded, writes::add)
+        local = DittoPointLedger(localPrefs, pointAccess)
         assertFalse(local.hasPending())
         val live = writes.single()
         var remote = DittoPointIngress(remotePrefs)
@@ -90,13 +89,13 @@ class DittoDocumentFlowTest {
             local.delete("synthetic-point", "different-author", now + 1)
         }
         local.delete("synthetic-point", "synthetic-author", now + 1)
-        val errors = mutableListOf<Exception>()
-        local.retry({ throw IOException("synthetic tombstone write failure") }, errors::add)
-        assertEquals(1, errors.size)
         assertTrue(local.hasPending())
+        val queued = JSONObject(localPrefs.all.values.single() as String)
+        assertTrue(queued.getBoolean("directNeverDispatched"))
 
-        local = DittoPointLedger(localPrefs)
+        local = DittoPointLedger(localPrefs, PointAccessGate())
         assertTrue(local.hasPending())
+        assertTrue(local.hasRetryablePending())
         local.retry(writes::add) { throw it }
         assertFalse(local.hasPending())
         val tombstone = writes.last()
@@ -114,18 +113,94 @@ class DittoDocumentFlowTest {
     }
 
     @Test
-    fun `point persistence failure prevents write and same instance repairs before retry`() {
+    fun `throw after native write fences retries edits and replacement ledger`() {
+        val prefs = preferences()
+        val ledger = DittoPointLedger(prefs, pointAccess)
+        val encoded = DittoMapDocument.encode(pointInput())
+        val captured = mutableListOf<Map<String, Any?>>()
+        val writer = DittoPointWriter(pointAccess) {
+            captured.add(it)
+            throw IOException("native outcome unknown")
+        }
+        ledger.created("synthetic-point", "synthetic-author")
+        assertThrows(IOException::class.java) { ledger.publish(encoded, writer::write) }
+        assertEquals(1, captured.size)
+        var error: Exception? = null
+        ledger.retry(writer::write) { error = it }
+        assertTrue(error is IllegalStateException)
+        assertThrows(IllegalStateException::class.java) {
+            ledger.publish(DittoMapDocument.encode(pointInput().copy(timeMillis = now + 1)), writer::write)
+        }
+        assertThrows(IllegalStateException::class.java) { ledger.delete("synthetic-point", "synthetic-author", now + 1) }
+        val replacement = DittoPointLedger(prefs, pointAccess)
+        error = null
+        replacement.retry(writer::write) { error = it }
+        assertTrue(error is IllegalStateException)
+        assertThrows(IllegalStateException::class.java) { writer.write(captured.single()) }
+        assertEquals(1, captured.size)
+        val reconstructedAccess = PointAccessGate()
+        val reconstructed = DittoPointLedger(prefs, reconstructedAccess)
+        val reconstructedWriter = DittoPointWriter(reconstructedAccess) {
+            fail("unresolved attempt must fence native writes")
+            throw IllegalStateException()
+        }
+        error = null
+        reconstructed.retry(reconstructedWriter::write) { error = it }
+        assertTrue(error is IllegalStateException)
+        assertThrows(IllegalStateException::class.java) { reconstructedWriter.write(captured.single()) }
+    }
+
+    @Test
+    fun `native point writer requires a recorded ledger attempt`() {
+        val ledger = DittoPointLedger(preferences(), pointAccess)
+        var saved: Map<String, Any?>? = null
+        var calls = 0
+        val writer = DittoPointWriter(pointAccess) {
+            calls++
+            saved = it
+            val id = DittoDocumentId("synthetic-point")
+            TrackWriteReceipt(id, listOf(DittoWriteTransactionResult.Inserted(id, "mapitem")))
+        }
+        ledger.created("synthetic-point", "synthetic-author")
+        ledger.publish(DittoMapDocument.encode(pointInput()), writer::write)
+        assertEquals(1, calls)
+        assertFalse(ledger.hasPending())
+        assertThrows(IllegalStateException::class.java) { writer.write(checkNotNull(saved)) }
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `point persistence failure prevents write and poisons same process`() {
         val prefs = FailOncePreferences(preferences())
-        val ledger = DittoPointLedger(prefs)
+        val ledger = DittoPointLedger(prefs, pointAccess)
         ledger.created("synthetic-point", "synthetic-author")
         prefs.failNext = true
         var calls = 0
         val encoded = DittoMapDocument.encode(pointInput())
         assertThrows(IllegalStateException::class.java) { ledger.publish(encoded) { calls++ } }
         assertEquals(0, calls)
-        assertTrue(ledger.publish(encoded) { calls++ })
+        assertThrows(IllegalStateException::class.java) { ledger.publish(encoded) { calls++ } }
+        assertThrows(IllegalStateException::class.java) { DittoPointLedger(prefs, pointAccess) }
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun `failed post-write acknowledgment blocks retry and replacement ledger`() {
+        val prefs = FailOncePreferences(preferences())
+        val ledger = DittoPointLedger(prefs, pointAccess)
+        ledger.created("synthetic-point", "synthetic-author")
+        var calls = 0
+        assertThrows(IllegalStateException::class.java) {
+            ledger.publish(DittoMapDocument.encode(pointInput())) {
+                calls++
+                prefs.failNext = true
+            }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ledger.retry({ calls++ }, { throw it })
+        }
+        assertThrows(IllegalStateException::class.java) { DittoPointLedger(prefs, pointAccess) }
         assertEquals(1, calls)
-        assertFalse(DittoPointLedger(prefs).hasPending())
     }
 
     @Test

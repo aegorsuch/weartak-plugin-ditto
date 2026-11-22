@@ -5,25 +5,12 @@ umask 077
 
 PROJECT_ROOT="${CI_PROJECT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 CORE_BUILDER_COMMIT="86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3"
+CORE_BUILDER_TREE="b73301802e4031ffe5fcae7429775e77a295bb5b"
 CORE_REPOSITORY="https://git.tak.gov/core/weartak-core/wearos-tak-civ.git"
 
 mkdir -p "$PROJECT_ROOT/.gradle"
 SDK_AAR="$PROJECT_ROOT/.gradle/verified-weartak-plugin-sdk-release.aar"
 rm -f "$SDK_AAR"
-HOST_SDK_AAR="$PROJECT_ROOT/.gradle/verified-weartak-plugin-host-services-sdk-release.aar"
-rm -f "$HOST_SDK_AAR"
-diagnostic=false
-if [ "${WEARTAK_SDK_HASH_DIAGNOSTIC:-}" = true ] &&
-    [ "${CI:-}" = true ] && [ "${CI_SERVER_HOST:-}" = git.tak.gov ] &&
-    [ "${CI_PROJECT_ID:-}" = 6786 ] &&
-    [ "${CI_COMMIT_BRANCH:-}" = aegorsuch-weartak-313-ditto-ownership-bridge ] &&
-    [ "${CI_JOB_NAME:-}" = temporary_sdk_hash_diagnostic ] &&
-    [ "${CI_DEBUG_TRACE:-false}" = false ]; then
-    diagnostic=true
-    DIAGNOSTIC_DIR="$PROJECT_ROOT/.gradle/sdk-hash-diagnostic"
-    mkdir -p "$DIAGNOSTIC_DIR"
-    rm -f "$DIAGNOSTIC_DIR/unverified-sdk.aar" "$DIAGNOSTIC_DIR/build-metadata.txt"
-fi
 if [ -z "${CI_JOB_TOKEN:-}" ]; then
     echo "GitLab CI_JOB_TOKEN is required for the pinned SDK" >&2
     exit 1
@@ -33,7 +20,7 @@ job_token=$CI_JOB_TOKEN
 unset CI_JOB_TOKEN
 WORK_ROOT="$(mktemp -d "$PROJECT_ROOT/.gradle/ci-plugin-sdk.XXXXXX")"
 published=false
-trap 'unset job_token; if [ "$published" != true ]; then rm -f "$SDK_AAR" "$HOST_SDK_AAR"; fi; rm -rf "$WORK_ROOT"' EXIT
+trap 'unset job_token; if [ "$published" != true ]; then rm -f "$SDK_AAR"; fi; rm -rf "$WORK_ROOT"' EXIT
 trap 'exit 1' HUP INT TERM
 
 for name in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
@@ -81,46 +68,21 @@ ci/plugin-sdk-transport/transport-v1-overlay.zip
         exit 1
     fi
 )
-HOST_INPUTS="
-gradle/libs.versions.toml
-weartak-plugin-host-services-sdk
-"
 echo "Materializing pinned core inputs without job token" >&2
-for path in $INPUTS $HOST_INPUTS; do
+[ "$(git -C "$CORE_ROOT" rev-parse "$CORE_BUILDER_COMMIT^{tree}")" = "$CORE_BUILDER_TREE" ] || {
+    echo "Unexpected core SDK builder tree" >&2; exit 1;
+}
+for path in $INPUTS; do
     git -C "$CORE_ROOT" cat-file -e "$CORE_BUILDER_COMMIT:$path"
 done
 git -C "$CORE_ROOT" -c core.hooksPath=/dev/null -c core.autocrlf=false \
-    checkout "$CORE_BUILDER_COMMIT" -- $INPUTS $HOST_INPUTS
-
-capture_failed_sdk() {
-    [ "$diagnostic" = true ] || return 0
-    candidate="$CORE_ROOT/.gradle/sdk/35b294158c60-a818af15b332/build/outputs/aar/weartak-plugin-sdk-release.aar"
-    [ -f "$candidate" ] || return 0
-    cp "$candidate" "$DIAGNOSTIC_DIR/unverified-sdk.aar"
-    {
-        printf '%s\n' 'Unverified SDK candidate; checksum failure remains enforced.'
-        printf '%s\n' "Core source commit: $CORE_BUILDER_COMMIT"
-        printf '%s\n' 'SDK source commit: 35b294158c60ab455eb27ad7e69407efc6a6affc'
-        printf '%s\n' 'SDK overlay SHA-256: a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6'
-        printf 'SDK AAR SHA-256: '
-        sha256sum "$DIAGNOSTIC_DIR/unverified-sdk.aar" | awk '{print $1}'
-        printf 'Platform: '
-        uname -srm
-        java_version=$(java -version 2>&1) || java_version=
-        java_version=$(printf '%s\n' "$java_version" | sed -n 's/^\(openjdk\|java\) version "\([0-9][0-9._+]*\)".*/\2/p' | head -n 1)
-        printf 'Java version: %s\n' "${java_version:-unavailable}"
-    } > "$DIAGNOSTIC_DIR/build-metadata.txt"
-}
+    checkout "$CORE_BUILDER_COMMIT" -- $INPUTS
+cp "$PROJECT_ROOT/ci/plugin-sdk.json" "$CORE_ROOT/ci/plugin-sdk.json"
 
 case "$(uname -s)" in
     Linux*)
         SDK_PLATFORM="linux"
-        if (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" sh ci/build_plugin_sdk.sh) >&2; then
-            :
-        else
-            capture_failed_sdk
-            exit 1
-        fi
+        (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" sh ci/build_plugin_sdk.sh) >&2
         ;;
     MINGW*|MSYS*|CYGWIN*)
         SDK_PLATFORM="windows"
@@ -133,12 +95,6 @@ case "$(uname -s)" in
 esac
 unset job_token
 
-HOST_SDK_ROOT="$CORE_ROOT/weartak-plugin-host-services-sdk"
-GRADLE="$GRADLE_USER_HOME/wrapper/dists/gradle-8.14.5-bin/690y85m0j9nfaub7xoiayko8a/gradle-8.14.5/bin/gradle"
-[ -x "$GRADLE" ] || { echo "Verified Gradle 8.14.5 launcher is unavailable" >&2; exit 1; }
-"$GRADLE" -p "$HOST_SDK_ROOT" assembleRelease --no-daemon --max-workers=2 \
-    -Pkotlin.compiler.execution.strategy=in-process --console=plain >&2
-
 PIN="$CORE_ROOT/ci/plugin-sdk.json"
 SDK_COMMIT="$(jq -er .commit "$PIN")"
 OVERLAY_SHA="$(jq -er .overlay.source_sha256 "$PIN")"
@@ -149,21 +105,8 @@ EXPECTED_SHA="$(jq -er ".release_sha256.$SDK_PLATFORM" "$PIN")"
 [ -f "$SOURCE_AAR" ] || { echo "Verified plugin SDK AAR was not produced" >&2; exit 1; }
 ACTUAL_SHA="$(sha256sum "$SOURCE_AAR" | awk '{print $1}')"
 [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || { echo "Unexpected plugin SDK AAR hash" >&2; exit 1; }
-HOST_SOURCE_AAR="$HOST_SDK_ROOT/build/outputs/aar/weartak-plugin-host-services-sdk-release.aar"
-[ -f "$HOST_SOURCE_AAR" ] || { echo "Pinned host-services SDK AAR was not produced" >&2; exit 1; }
-HOST_CLASSES_DIR="$WORK_ROOT/host-sdk-classes"
-mkdir -p "$HOST_CLASSES_DIR"
-(cd "$HOST_CLASSES_DIR" && jar xf "$HOST_SOURCE_AAR" classes.jar)
-HOST_CLASSES_SHA="$(sha256sum "$HOST_CLASSES_DIR/classes.jar" | awk '{print $1}')"
-[ "$HOST_CLASSES_SHA" = "b25660ef03cd2b4cfb5e1d530d8ca9f84e64c528e106cfd30da9a4280b718029" ] || {
-    echo "Unexpected host-services SDK contract classes" >&2; exit 1;
-}
-HOST_SOURCE_SHA="$(sha256sum "$HOST_SOURCE_AAR" | awk '{print $1}')"
 cp "$SOURCE_AAR" "$SDK_AAR"
-cp "$HOST_SOURCE_AAR" "$HOST_SDK_AAR"
 SDK_COPIED_SHA="$(sha256sum "$SDK_AAR" | awk '{print $1}')"
-HOST_COPIED_SHA="$(sha256sum "$HOST_SDK_AAR" | awk '{print $1}')"
 [ "$SDK_COPIED_SHA" = "$EXPECTED_SHA" ] || { echo "Plugin SDK AAR copy checksum mismatch" >&2; exit 1; }
-[ "$HOST_COPIED_SHA" = "$HOST_SOURCE_SHA" ] || { echo "Host-services SDK AAR copy checksum mismatch" >&2; exit 1; }
 published=true
 printf '%s\n' "$SDK_AAR"
