@@ -39,6 +39,18 @@
             </intent-filter>
         </activity>
         <activity
+            android:name=".MeshPermissionActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:permission="com.weartak.plugin.permission.BIND_PLUGIN"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="com.weartak.plugin.ditto.action.REQUEST_MESH_PERMISSIONS_V1" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity
             android:name=".GroupActivity"
             android:exported="false" />
         <service

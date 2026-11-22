@@ -51,6 +51,7 @@ internal class DittoPluginBinder(
     groupFactory: () -> PrivateGroups = { PrivateGroups.forApp(context) },
     private val pdlModeReader: () -> IdentitySummary.Source? = { readPdlMode(context) },
     private val modeExecutor: ExecutorService = Executors.newSingleThreadExecutor(),
+    private val meshPermissions: () -> Int? = { MeshPermissionStatus.forApp(context).current() },
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
     private var closed = false
@@ -63,6 +64,7 @@ internal class DittoPluginBinder(
     init {
         pluginOnly.setStateListener(routeStatus::update)
         PdlModeStatus.addListener(modeListener)
+        MeshPermissionStatus.addListener(modeListener)
     }
 
     private data class Host(val uid: Int, val packageName: String)
@@ -97,7 +99,10 @@ internal class DittoPluginBinder(
         }
         val statusExtras = extras?.let { Bundle(it) } ?: Bundle()
         identitySummary.snapshot()?.let { statusExtras.putBundle(IDENTITY_SUMMARY_V1, it) }
-        if (host != null) PdlModeStatus.current()?.let { statusExtras.putInt(PdlModeStatus.KEY, it) }
+        if (host != null) {
+            PdlModeStatus.current()?.let { statusExtras.putInt(PdlModeStatus.KEY, it) }
+            runCatching(meshPermissions).getOrNull()?.let { statusExtras.putInt(MeshPermissionStatus.KEY, it) }
+        }
         return PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
     }
 
@@ -221,6 +226,7 @@ internal class DittoPluginBinder(
         host = null
         hostCallback = null
         PdlModeStatus.removeListener(modeListener)
+        MeshPermissionStatus.removeListener(modeListener)
         modeExecutor.shutdown()
         identitySummary.close()
         pliProfile?.clear()

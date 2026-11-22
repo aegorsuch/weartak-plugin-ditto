@@ -210,6 +210,17 @@ class DittoPluginServiceTest {
         assertTrue(identityActivity.enabled)
         assertTrue(identityActivity.exported)
         assertEquals(WearTakPluginContract.PERMISSION_BIND_PLUGIN, identityActivity.permission)
+        val meshPrompt = app.packageManager.getActivityInfo(
+            ComponentName(app, MeshPermissionActivity::class.java), 0,
+        )
+        assertTrue(meshPrompt.exported)
+        assertEquals(WearTakPluginContract.PERMISSION_BIND_PLUGIN, meshPrompt.permission)
+        assertEquals(
+            listOf(MeshPermissionActivity::class.java.name),
+            app.packageManager.queryIntentActivities(
+                Intent(MeshPermissionStatus.ACTION_REQUEST).setPackage(app.packageName), 0,
+            ).map { it.activityInfo.name },
+        )
         val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)
         assertNotNull(launch)
         assertEquals(Intent.ACTION_MAIN, launch!!.action)
@@ -702,6 +713,7 @@ class DittoPluginServiceTest {
             lifecycle,
             pdlModeReader = { IdentitySummary.Source.CUSTOM },
             modeExecutor = modeExecutor,
+            meshPermissions = { MeshPermissionStatus.MISSING },
         )
         var notifications = 0
         val callbackBinder = object : Binder() {
@@ -713,8 +725,10 @@ class DittoPluginServiceTest {
         try {
             binder.registerHostCallback(IWearTakHostCallback.Stub.asInterface(callbackBinder))
             assertFalse(binder.getStatus().extras.containsKey(PdlModeStatus.KEY))
+            assertFalse(binder.getStatus().extras.containsKey(MeshPermissionStatus.KEY))
             binder.initializePluginV2(init(), null, null)
             assertFalse(binder.getStatus().extras.containsKey(PdlModeStatus.KEY))
+            assertEquals(MeshPermissionStatus.MISSING, binder.getStatus().extras.getInt(MeshPermissionStatus.KEY))
             notifications = 0
             modeExecutor.runAll()
             assertEquals(1, notifications)

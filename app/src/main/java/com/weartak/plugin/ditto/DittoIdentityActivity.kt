@@ -6,8 +6,12 @@
  */
 package com.weartak.plugin.ditto
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
@@ -77,18 +81,17 @@ import java.util.concurrent.Executors
 class DittoIdentityActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val settings by lazy { settingsFactory?.invoke() ?: PdlOwnedSettings.forApp(applicationContext) }
-    private val permissionGate by lazy {
-        MeshPermissionGate(permissionProbeFactory?.invoke() ?: DittoMeshPermissionProbe(applicationContext))
-    }
+    private val meshStatus by lazy { MeshPermissionStatus.forApp(applicationContext) }
     private var view by mutableStateOf<PdlSettingsView?>(null)
     private var busy by mutableStateOf(true)
     private var editingCustom by mutableStateOf(false)
-    private var permissionsRequested = false
+    private var meshMissing by mutableStateOf(false)
+    private var meshBlocked = false
+    private var permissionRequestInFlight = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        permissionsRequested = savedInstanceState?.getBoolean(PERMISSIONS_REQUESTED) == true
         setContent {
             MaterialTheme {
                 if (editingCustom) {
@@ -105,6 +108,8 @@ class DittoIdentityActivity : ComponentActivity() {
                         onCommunity = { applySettings(null) { selectCommunity() } },
                         onCustom = { editingCustom = true },
                         onGroups = { startActivity(Intent(this, GroupActivity::class.java)) },
+                        meshMissing = meshMissing,
+                        onMeshPermissions = ::requestMeshByUser,
                         onBack = ::finish,
                     )
                 }
@@ -115,7 +120,18 @@ class DittoIdentityActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        requestMissingPermissions()
+        if (permissionRequestInFlight) return
+        // Shared persistent one-shot: the first open (or host launch) prompts; later opens only
+        // surface the recoverable "allow" chip. Recomputed from Android's actual grants.
+        worker.execute {
+            val automatic = runCatching { meshStatus.claimAutomaticPrompt() }.getOrNull()
+            val missing = runCatching { meshStatus.missingForUserRequest() }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                meshMissing = missing.isNotEmpty()
+                if (!automatic.isNullOrEmpty() && !permissionRequestInFlight) requestMesh(automatic)
+            }
+        }
     }
 
     private fun confirmCustom(input: String) {
@@ -169,16 +185,32 @@ class DittoIdentityActivity : ComponentActivity() {
         }
     }
 
-    private fun requestMissingPermissions() {
-        if (permissionsRequested || permissionGate.isRequestInFlight) return
-        val missing = permissionGate.beginEnable() ?: return
-        if (missing.isEmpty()) return
-        permissionsRequested = true
+    private fun requestMeshByUser() {
+        if (permissionRequestInFlight) return
+        if (meshBlocked) {
+            try {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+            } catch (_: ActivityNotFoundException) {
+                toast(R.string.mesh_permissions_settings_unavailable)
+            }
+            return
+        }
+        worker.execute {
+            val missing = runCatching { meshStatus.missingForUserRequest() }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                meshMissing = missing.isNotEmpty()
+                if (missing.isNotEmpty() && !permissionRequestInFlight) requestMesh(missing)
+            }
+        }
+    }
+
+    private fun requestMesh(missing: List<String>) {
+        permissionRequestInFlight = true
         try {
-            @Suppress("DEPRECATION")
             requestPermissions(missing.toTypedArray(), REQUEST_MESH_PERMISSIONS)
-        } catch (_: SecurityException) {
-            permissionGate.completeRequest()
+        } catch (_: RuntimeException) {
+            permissionRequestInFlight = false
             Log.w(TAG, "Mesh permission request unavailable")
         }
     }
@@ -190,12 +222,13 @@ class DittoIdentityActivity : ComponentActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_MESH_PERMISSIONS) permissionGate.completeRequest()
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean(PERMISSIONS_REQUESTED, permissionsRequested)
-        super.onSaveInstanceState(outState)
+        if (requestCode != REQUEST_MESH_PERMISSIONS) return
+        permissionRequestInFlight = false
+        val denied = permissions.filterIndexed { index, _ -> grantResults.getOrNull(index) != PackageManager.PERMISSION_GRANTED }
+        // Android no longer shows its dialog once a permission is denied without rationale.
+        meshBlocked = denied.isNotEmpty() && denied.none(::shouldShowRequestPermissionRationale)
+        meshMissing = denied.isNotEmpty()
+        worker.execute { runCatching { meshStatus.changed() } }
     }
 
     override fun onDestroy() {
@@ -208,9 +241,7 @@ class DittoIdentityActivity : ComponentActivity() {
     internal companion object {
         private const val TAG = "DittoSettings"
         private const val REQUEST_MESH_PERMISSIONS = 102
-        private const val PERMISSIONS_REQUESTED = "permissionsRequested"
         internal var settingsFactory: (() -> PdlOwnedSettings)? = null
-        internal var permissionProbeFactory: (() -> MeshPermissionProbe)? = null
     }
 }
 
@@ -221,6 +252,8 @@ private fun DittoIdentityPage(
     onCommunity: () -> Unit,
     onCustom: () -> Unit,
     onGroups: () -> Unit,
+    meshMissing: Boolean,
+    onMeshPermissions: () -> Unit,
     onBack: () -> Unit,
 ) {
     var showHelp by remember { mutableStateOf(false) }
@@ -272,6 +305,20 @@ private fun DittoIdentityPage(
                         },
                         shape = RoundedCornerShape(0.dp, 0.dp, 20.dp, 20.dp),
                     )
+                }
+                if (meshMissing) {
+                    item { Spacer(modifier = Modifier.height(8.dp)) }
+                    item {
+                        Chip(
+                            modifier = Modifier.fillMaxWidth().testTag("ditto-mesh-permissions"),
+                            onClick = onMeshPermissions,
+                            label = { Text(stringResource(R.string.mesh_permissions_needed)) },
+                            secondaryLabel = {
+                                Text(stringResource(R.string.mesh_permissions_needed_summary), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            },
+                            colors = ChipDefaults.primaryChipColors(),
+                        )
+                    }
                 }
                 item { Spacer(modifier = Modifier.height(8.dp)) }
                 item {

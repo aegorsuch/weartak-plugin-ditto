@@ -44,4 +44,7 @@
     <string name="group_storage_error">Group storage unavailable. No change was confirmed.</string>
     <string name="group_active">Active: %1$s</string>
     <string name="group_select">Use %1$s</string>
+    <string name="mesh_permissions_needed">Allow Ditto mesh</string>
+    <string name="mesh_permissions_needed_summary">Nearby device permissions are needed for mesh</string>
+    <string name="mesh_permissions_settings_unavailable">Open Settings to allow nearby device permissions</string>
 </resources>
