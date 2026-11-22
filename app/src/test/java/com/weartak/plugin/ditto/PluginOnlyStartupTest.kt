@@ -690,6 +690,43 @@ class PluginOnlyStartupTest {
     }
 
     @Test
+    fun `native startup failure without engine poisons process gate`() {
+        val gate = PluginOnlyRuntimeGate()
+        val firstExecutor = Executors.newSingleThreadExecutor()
+        val secondExecutor = Executors.newSingleThreadExecutor()
+        val starts = java.util.concurrent.atomic.AtomicInteger()
+        val first = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admit {
+                starts.incrementAndGet()
+                error("synthetic native startup failure")
+            }
+            engine()
+        }, firstExecutor, processGate = gate)
+        val second = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admit { starts.incrementAndGet() }
+            engine()
+        }, secondExecutor, processGate = gate)
+        try {
+            first.initialize(123, "host", extras(Identity()), Control())
+            first.start()
+            firstExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, first.state())
+            assertFalse(gate.acquire(first, 1))
+
+            second.initialize(123, "host", extras(Identity()), Control())
+            second.start()
+            secondExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, second.state())
+            assertEquals(1, starts.get())
+        } finally {
+            first.close()
+            second.close()
+            firstExecutor.awaitTermination(5, TimeUnit.SECONDS)
+            secondExecutor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun `stop during transport registration cleans orphan session and permits restart`() {
         val executor = Executors.newSingleThreadExecutor()
         val starts = java.util.concurrent.atomic.AtomicInteger()

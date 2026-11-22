@@ -348,6 +348,12 @@ internal class PluginOnlyStartup(
                         if (closeError is InterruptedException) Thread.currentThread().interrupt()
                         error.addSuppressed(closeError)
                     }
+                    val nativeAdmissionWithoutEngine = pending == null && synchronized(lock) {
+                        nativeAdmitted && engine == null && !cleanupInProgress
+                    }
+                    if (nativeAdmissionWithoutEngine) {
+                        processGate.release(this, provenStopped = false)
+                    }
                     synchronized(lock) {
                         state = if (nativeAdmitted || processGateUnavailable) {
                             State.UNCERTAIN

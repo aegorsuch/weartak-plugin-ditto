@@ -69,19 +69,20 @@ variable, checks that it is present, and embeds it in `BuildConfig` and the APK.
 The plugin runtime uses this plugin-owned PDL; it does not read identity from the
 host. Anyone with the APK can recover the embedded value, so masking protects logs
 and CI configuration only, not the credential from APK recipients. Configure the
-variable as protected and masked in project/group CI settings; repository source
-cannot verify that setting or whether a value is currently configured. Current
-accessible project/group metadata does not expose `DITTO_COMMUNITY_IDENTITY`, and
-instance-variable metadata access is forbidden, so provisioning remains unverified.
-This is a release blocker: an authorized CI maintainer must confirm secure
-provisioning and a successful protected signed build before merge or release claims.
+the variable as protected and masked in project/group CI settings. Authorized
+metadata-only verification confirmed the plugin project variable is present, protected,
+masked, raw, and scoped to `*`; its value was not read or printed. The protected-main
+signed build runs after merge and must still verify that the configured input is
+consumed successfully before any signed artifact is treated as release-ready.
 Unsigned CI tests clear the variable before building. Users can select the embedded
 COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encrypted
 and apply on the next host start. Migration remains inactive. Do not commit the value
 or print it in job logs.
 
-This consumer is not production-ready merely because canonical version resolution
-works. The current TAK.gov default is `main`.
+The protected-main signed build is a post-merge release/install gate, not a prerequisite
+for merging the source change. It must confirm the merged source SHA, canonical version,
+signer, and ARMv7 native libraries before artifact delivery or device testing. The
+current TAK.gov default is `main`.
 Existing signing checks and protected default-branch restrictions remain required.
 There is no release or mirror publisher: the signed job only retains expiring CI
 artifacts. No project settings, token allowlists, credentials, or publishing
