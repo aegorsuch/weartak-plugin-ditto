@@ -25,7 +25,10 @@ plugin-only v1 plus Transport v1 and Point v1 controls in authenticated host ext
 older hosts fail closed. The separate package owns encrypted PDL selection and
 storage; users can select the embedded COMMUNITY PDL or enter a custom PDL in external
 settings. Identity changes apply on the next host start, while the host controls
-whether the runtime runs. The plugin does not import host identity, transfer Ditto
+whether the runtime runs. Authenticated plugin status exposes only the non-secret
+selection mode as Int extra `com.weartak.plugin.ditto.pdlMode.v1` (1 = Community,
+2 = Private/custom, 3 = Not configured; absent = unknown) and notifies the registered
+host callback when it changes; PDL contents are never exposed. The plugin does not import host identity, transfer Ditto
 history, or perform a live core/plugin cutover. The host release must remove its
 bundled Ditto engine before this plugin runtime is enabled. Earlier ownership,
 migration, hydration, and retirement implementations remain inactive.
@@ -233,7 +236,10 @@ Keystore AES key. A missing key, invalid file, or failed write fails closed rath
 than selecting Community. Group IDs are opaque and independent of display names.
 Authenticated host settings expose group names and IDs, not keys.
 
-The signature-permission-protected launcher activity provides watch-local creation,
+The signature-permission-protected launcher activity is the Core-style Ditto identity
+page (Community/Custom PDL, PDL help, diagnostics). It requests missing Ditto mesh
+permissions automatically and links to the private groups page, which provides
+watch-local creation,
 selection, invitation import and deliberate export. Core currently falls back to
 `getLaunchIntentForPackage` when hosted main UI is unavailable; settings capability
 flags do not select the activity route. The document picker may be unavailable.

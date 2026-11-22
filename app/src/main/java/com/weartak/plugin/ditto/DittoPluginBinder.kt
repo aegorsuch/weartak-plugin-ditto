@@ -49,15 +49,20 @@ internal class DittoPluginBinder(
     private val identitySummary: IdentitySummary = IdentitySummary(),
     private val preactivation: PluginPreactivation? = null,
     groupFactory: () -> PrivateGroups = { PrivateGroups.forApp(context) },
+    private val pdlModeReader: () -> IdentitySummary.Source? = { readPdlMode(context) },
+    private val modeExecutor: ExecutorService = Executors.newSingleThreadExecutor(),
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
     private var closed = false
     private var host: Host? = null
+    private var hostCallback: IWearTakHostCallback? = null
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
+    private val modeListener: () -> Unit = ::notifyStatusChanged
 
     init {
         pluginOnly.setStateListener(routeStatus::update)
+        PdlModeStatus.addListener(modeListener)
     }
 
     private data class Host(val uid: Int, val packageName: String)
@@ -76,7 +81,9 @@ internal class DittoPluginBinder(
         PluginCapabilitiesParcel(externalSettingsActivity = true)
     }
     override fun getApiVersion() = bootstrapRead { WearTakPluginContract.CONTRACT_API_VERSION }
-    override fun getStatus() = bootstrapRead {
+    override fun getStatus() = bootstrapRead { statusLocked() }
+
+    private fun statusLocked(): PluginStatusParcel {
         val extras = if (host != null) pliProfile?.acknowledgment() else null
         val message = when (preactivation?.state() ?: PluginPreactivation.State.UNAVAILABLE) {
             PluginPreactivation.State.PENDING -> "Ditto preactivation pending"
@@ -90,7 +97,8 @@ internal class DittoPluginBinder(
         }
         val statusExtras = extras?.let { Bundle(it) } ?: Bundle()
         identitySummary.snapshot()?.let { statusExtras.putBundle(IDENTITY_SUMMARY_V1, it) }
-        PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
+        if (host != null) PdlModeStatus.current()?.let { statusExtras.putInt(PdlModeStatus.KEY, it) }
+        return PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
     }
 
     override fun initializePlugin(init: PluginInitParcel?, control: IWearTakPluginControl?) {
@@ -136,6 +144,7 @@ internal class DittoPluginBinder(
             routeStatus.initialize(init, pluginOnly.state())
             if (acceptsProfile) pliProfile?.initialize(init.hostExtras) else pliProfile?.clear()
             pluginOnly.initialize(uid, init.hostPackageName, init.hostExtras, control)
+            refreshPdlMode()
         }
     }
 
@@ -171,10 +180,15 @@ internal class DittoPluginBinder(
         } else {
             requireHost()
         }
-        if (callback != null) dispatch(PluginLifecycleEvent.HOST_CALLBACK_REGISTERED)
+        if (callback != null) {
+            hostCallback = callback
+            dispatch(PluginLifecycleEvent.HOST_CALLBACK_REGISTERED)
+        }
     }
 
-    override fun unregisterHostCallback(callback: IWearTakHostCallback?) = withHost { Unit }
+    override fun unregisterHostCallback(callback: IWearTakHostCallback?) = withHost {
+        if (callback != null && hostCallback?.asBinder() == callback.asBinder()) hostCallback = null
+    }
     override fun getSettingsSchema() = bootstrapRead {
         if (host == null) SettingsSchemaParcel() else readGroupSettings { it.schema() }
     }
@@ -205,6 +219,9 @@ internal class DittoPluginBinder(
     internal fun close() = synchronized(lock) {
         closed = true
         host = null
+        hostCallback = null
+        PdlModeStatus.removeListener(modeListener)
+        modeExecutor.shutdown()
         identitySummary.close()
         pliProfile?.clear()
         pluginOnly.close()
@@ -287,6 +304,28 @@ internal class DittoPluginBinder(
         throw IllegalStateException("Private group storage unavailable")
     }
 
+    private fun refreshPdlMode() {
+        try {
+            modeExecutor.execute { PdlModeStatus.update(pdlModeReader()) }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            Log.w(TAG, "PDL mode refresh unavailable")
+        }
+    }
+
+    private fun notifyStatusChanged() {
+        val (callback, status) = synchronized(lock) {
+            if (closed || host == null) return
+            (hostCallback ?: return) to statusLocked()
+        }
+        try {
+            callback.onPluginStatusChanged(status)
+        } catch (_: android.os.RemoteException) {
+            Log.w(TAG, "Host status callback unavailable")
+        } catch (_: RuntimeException) {
+            Log.w(TAG, "Host status callback failed")
+        }
+    }
+
     private fun dispatch(event: PluginLifecycleEvent) {
         val transition = lifecycle.dispatch(event)
         if (transition is PluginLifecycleTransition.Rejected) {
@@ -298,5 +337,12 @@ internal class DittoPluginBinder(
         internal const val IDENTITY_SUMMARY_V1 = "com.weartak.plugin.ditto.identitySummary.v1"
         private const val TAG = "DittoPlugin"
         internal const val UNAVAILABLE = "Ditto runtime inactive; check identity settings and host lifecycle"
+
+        private fun readPdlMode(context: Context): IdentitySummary.Source? = try {
+            PdlOwnedSettings.forApp(context).snapshot().identitySummarySource()
+        } catch (error: Exception) {
+            Log.w(TAG, "PDL mode unavailable: ${error.javaClass.simpleName}")
+            null
+        }
     }
 }

@@ -81,6 +81,16 @@ internal class PdlOwnedSettings(
     )
 
     companion object {
+        fun forApp(context: android.content.Context): PdlOwnedSettings {
+            val app = context.applicationContext
+            val store by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+                PdlMigrationStore.forApp(app).also {
+                    it.initializeStandalone(BuildConfig.DITTO_COMMUNITY_IDENTITY)
+                }
+            }
+            return local({ store }, { BuildConfig.DITTO_COMMUNITY_IDENTITY })
+        }
+
         fun local(
             store: () -> PdlMigrationStore,
             community: () -> String,

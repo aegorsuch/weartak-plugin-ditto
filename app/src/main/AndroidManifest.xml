@@ -24,17 +24,13 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_integration_ditto"
         android:label="@string/app_name">
         <meta-data
             android:name="com.google.android.wearable.standalone"
             android:value="true" />
         <activity
             android:name=".DittoIdentityActivity"
-            android:enabled="false"
-            android:exported="false"
-            android:permission="com.weartak.plugin.permission.BIND_PLUGIN" />
-        <activity
-            android:name=".GroupActivity"
             android:exported="true"
             android:permission="com.weartak.plugin.permission.BIND_PLUGIN">
             <intent-filter>
@@ -42,6 +38,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".GroupActivity"
+            android:exported="false" />
         <service
             android:name=".DittoPluginService"
             android:exported="true"
