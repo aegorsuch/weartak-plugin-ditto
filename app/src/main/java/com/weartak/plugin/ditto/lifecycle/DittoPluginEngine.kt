@@ -3,6 +3,7 @@ package com.weartak.plugin.ditto.lifecycle
 
 import android.content.Context
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import com.weartak.plugin.ditto.document.DittoContentWriter
 import com.weartak.plugin.ditto.document.DittoChatDocument
 import com.weartak.plugin.ditto.document.DittoCotDocument
@@ -191,16 +192,14 @@ internal class DittoPluginEngine(
     ) {
         check(hostSubscriptions == null && valid()) { "Ditto host egress unavailable" }
         val active = subscriptions({ collection, documents, sessionValid ->
-            documents.forEach { document ->
-                check(sessionValid()) { "Ditto host egress unavailable" }
+            forEachIsolatedRecord(collection, documents, sessionValid) { document ->
                 if (collection == "mapitem" && pointMetadata(document)) {
                     sendPoint(pointHost, sessionId, ownerUid, document, sessionValid)
-                } else {
-                val decoded = if (collection == "chat") DittoChatDocument.decode(document)
-                    else DittoCotDocument.decode(document)
-                val cot = decoded.xml
+                } else if (!hiddenRecord(document)) {
+                    val decoded = if (collection == "chat") DittoChatDocument.decode(document)
+                        else DittoCotDocument.decode(document)
                     transport.sendCot(
-                        cot,
+                        decoded.xml,
                         decoded.author,
                         document["e"] as? String ?: decoded.author,
                         decoded.uid,
@@ -316,6 +315,37 @@ internal class DittoPluginEngine(
     }
 
     companion object {
+        private const val TAG = "DittoHostEgress"
+
+        /** Legacy Core parity: hidden/removed records are not delivered (points handle deletion separately). */
+        internal fun hiddenRecord(document: Map<String, Any?>): Boolean =
+            document["_r"] == true || document["visible"] == false || document["f"] == false
+
+        /**
+         * Rejects an invalid peer record without stopping the remaining records or collections.
+         * Session/runtime failures ([IllegalStateException] etc.) still propagate and fence the session.
+         */
+        internal fun forEachIsolatedRecord(
+            collection: String,
+            documents: List<Map<String, Any?>>,
+            sessionValid: () -> Boolean,
+            handle: (Map<String, Any?>) -> Unit,
+        ): Int {
+            var rejected = 0
+            for (document in documents) {
+                check(sessionValid()) { "Ditto host egress unavailable" }
+                try {
+                    handle(document)
+                } catch (error: IllegalArgumentException) {
+                    check(sessionValid()) { "Ditto host egress unavailable" }
+                    rejected++
+                    Log.w(TAG, DittoLiveSubscriptions.failureSummary(error, "record", collection)
+                        .replace("Ditto subscriptions failed", "Rejected Ditto record"))
+                }
+            }
+            return rejected
+        }
+
         fun fromPdl(
             encoded: String,
             nowMillis: Long,

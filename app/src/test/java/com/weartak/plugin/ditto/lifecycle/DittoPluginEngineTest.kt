@@ -520,4 +520,35 @@ class DittoPluginEngineTest {
         assertEquals(DittoContractV1.LEASE_UNCERTAIN, binder.release(session, lease.generation).status)
         assertFalse(recovery.canBegin())
     }
+
+    @Test
+    fun `invalid host egress record is isolated while runtime failures stay fatal`() {
+        val handled = mutableListOf<Any?>()
+        val documents = listOf(mapOf("_id" to "bad"), mapOf("_id" to "good"))
+        val rejected = DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }) {
+            require(it["_id"] != "bad") { "Missing Ditto chat field" }
+            handled += it["_id"]
+        }
+        org.junit.Assert.assertEquals(1, rejected)
+        org.junit.Assert.assertEquals(listOf<Any?>("good"), handled)
+
+        org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }) { error("Point host unavailable") }
+        }
+        var valid = true
+        org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { valid }) {
+                valid = false
+                throw IllegalArgumentException("revoked mid-record")
+            }
+        }
+    }
+
+    @Test
+    fun `hidden records match legacy core visibility rules`() {
+        org.junit.Assert.assertTrue(DittoPluginEngine.hiddenRecord(mapOf("_r" to true)))
+        org.junit.Assert.assertTrue(DittoPluginEngine.hiddenRecord(mapOf("visible" to false)))
+        org.junit.Assert.assertTrue(DittoPluginEngine.hiddenRecord(mapOf("f" to false)))
+        org.junit.Assert.assertFalse(DittoPluginEngine.hiddenRecord(mapOf("_r" to false, "visible" to true)))
+    }
 }
