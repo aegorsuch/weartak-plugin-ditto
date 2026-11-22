@@ -51,7 +51,7 @@ internal class DittoPluginBinder(
     groupFactory: () -> PrivateGroups = { PrivateGroups.forApp(context) },
     private val pdlModeReader: () -> IdentitySummary.Source? = { readPdlMode(context) },
     private val modeExecutor: ExecutorService = Executors.newSingleThreadExecutor(),
-    private val meshPermissions: () -> Int? = { MeshPermissionStatus.forApp(context).current() },
+    private val meshPermissions: () -> Int? = { MeshPermissionStatus.forApp(context).observe() },
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
     private var closed = false
@@ -60,9 +60,10 @@ internal class DittoPluginBinder(
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
     private val modeListener: () -> Unit = { runOnModeExecutor(::notifyStatusChanged) }
+    // May fire inside a host status read (binder lock held); defer all work off that thread.
     private val permissionListener: () -> Unit = {
         modeListener()
-        pluginOnly.refreshPermissions()
+        runOnModeExecutor { pluginOnly.refreshPermissions() }
     }
     /** Host asked for the mesh runtime (startPlugin) and has not stopped/shut it down since. */
     private var runtimeRequested = false

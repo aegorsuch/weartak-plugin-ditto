@@ -47,7 +47,8 @@ peer delivery not proven), 4 = start requested but runtime unavailable/failed, 5
 uncertain cleanup or runtime state. Requested (2-5) follows host `startPlugin`, not sync
 success, so missing Android grants never read as stopped. Ditto 4.14.7 `startSync` does not
 reject missing grants; permission-gated transports stay idle until grants change. When the
-plugin observes a grant change (prompt result or its screen resuming) it calls
+plugin observes a grant change (prompt result, its screen resuming, or any authenticated host status read, so grants made
+in Android Settings are picked up when the host next reads status) it calls
 `Ditto.refreshPermissions()` on a current running engine only, serialized behind startup or
 cleanup and never restarting sync; a failed refresh fails closed (uncertain cleanup). Changes
 notify the host callback asynchronously. The plugin does not import host identity, transfer Ditto

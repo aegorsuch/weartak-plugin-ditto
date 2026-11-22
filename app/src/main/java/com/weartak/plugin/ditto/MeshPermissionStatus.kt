@@ -78,7 +78,16 @@ internal class MeshPermissionStatus(
 
     /** Call after any permission result or screen resume so the host re-reads [KEY]. */
     fun changed() {
-        val value = current()
+        publish(current())
+    }
+
+    /**
+     * Host status read: grants changed outside the plugin (e.g. Android Settings, then straight
+     * back to the host) are noticed here, so listeners still fire without a plugin screen.
+     */
+    fun observe(): Int? = current().also(::publish)
+
+    private fun publish(value: Int?) {
         val previous = synchronized(LOCK) { lastPublished.also { lastPublished = value } }
         if (previous != value) listeners.forEach { it() }
     }

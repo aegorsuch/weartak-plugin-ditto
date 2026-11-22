@@ -779,6 +779,9 @@ class DittoPluginServiceTest {
         val lifecycle = PluginLifecycleMachine()
         lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
         val binder = DittoPluginBinder(app, lifecycle, modeExecutor = QueuedExecutor())
+        var notified = 0
+        val listener: () -> Unit = { notified++ }
+        MeshPermissionStatus.addListener(listener)
         fun published() = binder.getStatus().extras.let {
             if (it.containsKey(MeshPermissionStatus.KEY)) it.getInt(MeshPermissionStatus.KEY) else null
         }
@@ -789,9 +792,15 @@ class DittoPluginServiceTest {
             val claim = MeshPermissionStatus.forApp(app).claimAutomaticPrompt()
             assertEquals(MeshPermissionStatus.AutomaticPrompt.Show(required.toList()), claim)
             assertEquals(MeshPermissionStatus.DECLINED, published())
+            // Granted in Android Settings; host reads status directly with no plugin screen.
+            val beforeExternalGrant = notified
             shadowOf(app).grantPermissions(*required)
             assertEquals(MeshPermissionStatus.GRANTED, published())
+            assertEquals(beforeExternalGrant + 1, notified)
+            assertEquals(MeshPermissionStatus.GRANTED, published())
+            assertEquals(beforeExternalGrant + 1, notified)
         } finally {
+            MeshPermissionStatus.removeListener(listener)
             binder.close()
             MeshPermissionStatus.resetForTest()
         }
