@@ -31,11 +31,16 @@ selection mode as Int extra `com.weartak.plugin.ditto.pdlMode.v1` (1 = Community
 host callback when it changes; PDL contents are never exposed. It also exposes Int extra
 `com.weartak.plugin.ditto.meshPermissions.v1`, recomputed from Android grants on each
 read (1 = granted, 2 = missing and one automatic prompt available, 3 = missing and the
-automatic prompt was already used). With Ditto mesh enabled and its own screen resumed,
-the host may start action `com.weartak.plugin.ditto.action.REQUEST_MESH_PERMISSIONS_V1`
-(signature-protected, UI-less) only when the value is 2. The plugin persists the one-shot
-before prompting, so duplicate or later launches finish silently; it rearms after all
-permissions are granted. Android's dialog remains the only consent. The plugin does not import host identity, transfer Ditto
+automatic prompt was already used; absent = grants unreadable, so the host must not prompt).
+It reports permissions only, not whether the host's Ditto mesh setting is on. With Ditto
+mesh enabled and its own screen resumed, the host may start action
+`com.weartak.plugin.ditto.action.REQUEST_MESH_PERMISSIONS_V1` (signature-protected,
+UI-less) only when the value is 2. The plugin persists the one-shot before prompting, so
+duplicate or later launches finish silently; if the marker cannot be saved or Android's
+dialog cannot be requested, nothing is consumed. It rearms after all permissions are
+granted. The activity returns `RESULT_OK` only when all are granted (otherwise
+`RESULT_CANCELED`) with the same extra when known, and the status callback fires on
+change. Android's dialog remains the only consent. The plugin does not import host identity, transfer Ditto
 history, or perform a live core/plugin cutover. The host release must remove its
 bundled Ditto engine before this plugin runtime is enabled. Earlier ownership,
 migration, hydration, and retirement implementations remain inactive.

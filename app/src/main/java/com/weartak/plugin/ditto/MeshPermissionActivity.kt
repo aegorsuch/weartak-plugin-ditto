@@ -2,6 +2,7 @@
 package com.weartak.plugin.ditto
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 
@@ -20,21 +21,17 @@ class MeshPermissionActivity : Activity() {
             inFlight = true
             return
         }
-        val missing = try {
-            status.claimAutomaticPrompt()
-        } catch (error: RuntimeException) {
-            Log.w(TAG, "Mesh permission prompt unavailable: ${error.javaClass.simpleName}")
-            null
-        }
-        if (missing.isNullOrEmpty()) {
-            finish()
+        val prompt = status.claimAutomaticPrompt()
+        if (prompt !is MeshPermissionStatus.AutomaticPrompt.Show) {
+            complete()
             return
         }
         inFlight = true
         try {
-            requestPermissions(missing.toTypedArray(), REQUEST_CODE)
-        } catch (_: RuntimeException) {
-            Log.w(TAG, "Mesh permission prompt unavailable")
+            requestPermissions(prompt.permissions.toTypedArray(), REQUEST_CODE)
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Mesh permission prompt unavailable: ${error.javaClass.simpleName}")
+            status.releaseAutomaticPrompt()
             complete()
         }
     }
@@ -52,9 +49,15 @@ class MeshPermissionActivity : Activity() {
 
     private var inFlight = false
 
+    /** Optional result for startActivityForResult callers; status also notifies the host. */
     private fun complete() {
         inFlight = false
-        runCatching { status.changed() }
+        val value = status.current()
+        status.changed()
+        setResult(
+            if (value == MeshPermissionStatus.GRANTED) RESULT_OK else RESULT_CANCELED,
+            Intent().apply { if (value != null) putExtra(MeshPermissionStatus.KEY, value) },
+        )
         finish()
     }
 

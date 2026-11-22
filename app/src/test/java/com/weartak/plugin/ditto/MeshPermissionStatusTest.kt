@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.weartak.plugin.ditto
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
+import com.weartak.plugin.ditto.MeshPermissionStatus.AutomaticPrompt.AlreadyUsed
+import com.weartak.plugin.ditto.MeshPermissionStatus.AutomaticPrompt.Granted
+import com.weartak.plugin.ditto.MeshPermissionStatus.AutomaticPrompt.Show
+import com.weartak.plugin.ditto.MeshPermissionStatus.AutomaticPrompt.Unavailable
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -35,23 +41,60 @@ class MeshPermissionStatusTest {
         MeshPermissionStatus.addListener(listener)
         try {
             assertEquals(MeshPermissionStatus.MISSING, status.current())
-            assertEquals(missing, status.claimAutomaticPrompt())
+            assertEquals(Show(missing), status.claimAutomaticPrompt())
             assertEquals(MeshPermissionStatus.DECLINED, status.current())
-            assertNull(status.claimAutomaticPrompt())
-            assertNull(MeshPermissionStatus({ missing }, prefs).claimAutomaticPrompt())
+            assertSame(AlreadyUsed, status.claimAutomaticPrompt())
+            assertSame(AlreadyUsed, MeshPermissionStatus({ missing }, prefs).claimAutomaticPrompt())
             assertEquals(missing, status.missingForUserRequest())
 
             missing = emptyList()
-            assertNull(status.claimAutomaticPrompt())
+            assertSame(Granted, status.claimAutomaticPrompt())
             assertEquals(MeshPermissionStatus.GRANTED, status.current())
 
             missing = listOf("android.permission.NEARBY_WIFI_DEVICES")
             assertEquals(MeshPermissionStatus.MISSING, status.current())
-            assertEquals(missing, status.claimAutomaticPrompt())
+            assertEquals(Show(missing), status.claimAutomaticPrompt())
             assertTrue(notifications >= 3)
         } finally {
             MeshPermissionStatus.removeListener(listener)
         }
+    }
+
+    @Test
+    fun `unreadable grants report unknown and never consume the automatic prompt`() {
+        val failing = MeshPermissionStatus({ throw SecurityException("hidden") }, prefs)
+        assertNull(failing.current())
+        assertNull(failing.missingForUserRequest())
+        assertSame(Unavailable, failing.claimAutomaticPrompt())
+        assertEquals(MeshPermissionStatus.MISSING, status.current())
+    }
+
+    @Test
+    fun `failed marker commit is unavailable rather than already used`() {
+        val failing = MeshPermissionStatus({ missing }, NonCommittingPrefs(prefs))
+        assertSame(Unavailable, failing.claimAutomaticPrompt())
+        assertEquals(MeshPermissionStatus.MISSING, failing.current())
+        assertEquals(Show(missing), status.claimAutomaticPrompt())
+    }
+
+    @Test
+    fun `claimed prompt that was never shown is released for retry`() {
+        assertEquals(Show(missing), status.claimAutomaticPrompt())
+        status.releaseAutomaticPrompt()
+        assertEquals(MeshPermissionStatus.MISSING, status.current())
+        assertEquals(Show(missing), status.claimAutomaticPrompt())
+    }
+
+    @Test
+    fun `host prompt activity returns unknown result when grants are unreadable`() {
+        MeshPermissionStatus.factory = { MeshPermissionStatus({ throw SecurityException("hidden") }, prefs) }
+        val controller = Robolectric.buildActivity(MeshPermissionActivity::class.java).setup()
+        val shadow = shadowOf(controller.get())
+        assertNull(shadow.lastRequestedPermission)
+        assertTrue(controller.get().isFinishing)
+        assertEquals(Activity.RESULT_CANCELED, shadow.resultCode)
+        assertFalse(checkNotNull(shadow.resultIntent).hasExtra(MeshPermissionStatus.KEY))
+        assertFalse(prefs.getBoolean("autoPromptConsumed", false))
     }
 
     @Test
@@ -70,6 +113,8 @@ class MeshPermissionStatusTest {
         first.get().onRequestPermissionsResult(request.requestCode, request.requestedPermissions, intArrayOf(-1))
         assertTrue(first.get().isFinishing)
         assertEquals(MeshPermissionStatus.DECLINED, status.current())
+        assertEquals(Activity.RESULT_CANCELED, shadowOf(first.get()).resultCode)
+        assertEquals(MeshPermissionStatus.DECLINED, shadowOf(first.get()).resultIntent.getIntExtra(MeshPermissionStatus.KEY, 0))
     }
 
     @Test
@@ -80,5 +125,16 @@ class MeshPermissionStatusTest {
         assertNull(shadowOf(controller.get()).lastRequestedPermission)
         assertTrue(controller.get().isFinishing)
         assertEquals(MeshPermissionStatus.GRANTED, status.current())
+        assertEquals(Activity.RESULT_OK, shadowOf(controller.get()).resultCode)
+    }
+
+    private class NonCommittingPrefs(private val delegate: SharedPreferences) : SharedPreferences by delegate {
+        override fun edit(): SharedPreferences.Editor = NonCommittingEditor(delegate.edit())
+    }
+
+    private class NonCommittingEditor(private val delegate: SharedPreferences.Editor) : SharedPreferences.Editor by delegate {
+        override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply { delegate.putBoolean(key, value) }
+        override fun remove(key: String?): SharedPreferences.Editor = apply { delegate.remove(key) }
+        override fun commit(): Boolean = false
     }
 }

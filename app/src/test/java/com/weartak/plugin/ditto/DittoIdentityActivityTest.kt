@@ -78,4 +78,25 @@ class DittoIdentityActivityTest {
             reopened.pause().stop().destroy()
         }
     }
+
+    @Test
+    fun `unreadable mesh grants do not prompt or consume the automatic prompt`() {
+        val store = PdlMigrationStore(Storage(), SecretKeySpec(ByteArray(32) { 6 }, "AES"))
+            .also { it.initializeStandalone("") }
+        DittoIdentityActivity.settingsFactory = { PdlOwnedSettings.local({ store }, { "" }) }
+        val prefs = org.robolectric.RuntimeEnvironment.getApplication()
+            .getSharedPreferences("identity-test-mesh-failure", android.content.Context.MODE_PRIVATE)
+            .also { it.edit().clear().commit() }
+        MeshPermissionStatus.factory = {
+            MeshPermissionStatus(MeshPermissionProbe { throw SecurityException("hidden") }, prefs)
+        }
+        val controller = Robolectric.buildActivity(DittoIdentityActivity::class.java).setup()
+        try {
+            idle()
+            assertNull(shadowOf(controller.get()).lastRequestedPermission)
+            assertFalse(prefs.getBoolean("autoPromptConsumed", false))
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
 }

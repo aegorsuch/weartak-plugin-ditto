@@ -3,6 +3,7 @@ package com.weartak.plugin.ditto
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
@@ -10,55 +11,91 @@ import java.util.concurrent.CopyOnWriteArraySet
  * [GRANTED], [MISSING] (host may auto-launch [MeshPermissionActivity] once from a foreground
  * screen), or [DECLINED] (an automatic prompt was already consumed; only a user-initiated
  * request from the plugin screen may prompt again). Always recomputed from Android's actual
- * grants; the one-shot marker is cleared once every permission is granted.
+ * grants; the one-shot marker is cleared once every permission is granted. Absent = unknown.
  */
 internal class MeshPermissionStatus(
     private val probe: MeshPermissionProbe,
     private val prefs: SharedPreferences,
 ) {
-    fun current(): Int = synchronized(LOCK) {
-        if (probe.missingPermissions().isEmpty()) {
-            if (prefs.getBoolean(AUTO_PROMPT_CONSUMED, false)) {
-                prefs.edit().remove(AUTO_PROMPT_CONSUMED).commit()
+    sealed interface AutomaticPrompt {
+        data class Show(val permissions: List<String>) : AutomaticPrompt
+        object Granted : AutomaticPrompt
+        object AlreadyUsed : AutomaticPrompt
+        /** Grants or prompt state could not be read/persisted; nothing was consumed. */
+        object Unavailable : AutomaticPrompt
+    }
+
+    /** Current wire value, or null (unknown; host must not act) when grants cannot be read. */
+    fun current(): Int? = synchronized(LOCK) {
+        val missing = missingOrNull() ?: return null
+        val consumed = prefs.getBoolean(AUTO_PROMPT_CONSUMED, false)
+        when {
+            missing.isEmpty() -> {
+                if (consumed && !prefs.edit().remove(AUTO_PROMPT_CONSUMED).commit()) {
+                    Log.w(TAG, "Mesh permission prompt state reset failed")
+                }
+                GRANTED
             }
-            GRANTED
-        } else if (prefs.getBoolean(AUTO_PROMPT_CONSUMED, false)) {
-            DECLINED
-        } else {
-            MISSING
+            consumed -> DECLINED
+            else -> MISSING
         }
     }
 
     /**
-     * Claims the single automatic prompt. Returns missing permissions to request, or null when
-     * nothing should be shown (already granted, or the automatic prompt was already consumed).
-     * The marker is persisted before prompting so a killed or duplicate launch cannot re-prompt.
+     * Claims the single automatic prompt. The marker is persisted before prompting so duplicate
+     * launches cannot re-prompt; callers that end up not showing Android's dialog must call
+     * [releaseAutomaticPrompt].
      */
-    fun claimAutomaticPrompt(): List<String>? {
+    fun claimAutomaticPrompt(): AutomaticPrompt {
         val claimed = synchronized(LOCK) {
-            val missing = probe.missingPermissions()
+            val missing = missingOrNull()
             when {
+                missing == null -> AutomaticPrompt.Unavailable
                 missing.isEmpty() -> {
                     prefs.edit().remove(AUTO_PROMPT_CONSUMED).commit()
-                    null
+                    AutomaticPrompt.Granted
                 }
-                prefs.getBoolean(AUTO_PROMPT_CONSUMED, false) -> null
-                prefs.edit().putBoolean(AUTO_PROMPT_CONSUMED, true).commit() -> missing
-                else -> null
+                prefs.getBoolean(AUTO_PROMPT_CONSUMED, false) -> AutomaticPrompt.AlreadyUsed
+                persistConsumed() -> AutomaticPrompt.Show(missing)
+                else -> AutomaticPrompt.Unavailable
             }
         }
         changed()
         return claimed
     }
 
-    /** User-initiated request; never suppressed by the automatic one-shot marker. */
-    fun missingForUserRequest(): List<String> = probe.missingPermissions()
+    /** Re-arms a claimed automatic prompt whose dialog was never requested. */
+    fun releaseAutomaticPrompt() {
+        synchronized(LOCK) {
+            val released = runCatching { prefs.edit().remove(AUTO_PROMPT_CONSUMED).commit() }.getOrDefault(false)
+            if (!released) Log.w(TAG, "Mesh permission prompt release failed")
+        }
+        changed()
+    }
+
+    /** Missing permissions for a user-initiated request, or null when grants cannot be read. */
+    fun missingForUserRequest(): List<String>? = missingOrNull()
 
     /** Call after any permission result or screen resume so the host re-reads [KEY]. */
     fun changed() {
         val value = current()
         val previous = synchronized(LOCK) { lastPublished.also { lastPublished = value } }
         if (previous != value) listeners.forEach { it() }
+    }
+
+    private fun missingOrNull(): List<String>? = try {
+        probe.missingPermissions()
+    } catch (error: RuntimeException) {
+        Log.w(TAG, "Mesh permission state unavailable: ${error.javaClass.simpleName}")
+        null
+    }
+
+    private fun persistConsumed(): Boolean = try {
+        prefs.edit().putBoolean(AUTO_PROMPT_CONSUMED, true).commit()
+            .also { if (!it) Log.w(TAG, "Mesh permission prompt state unavailable") }
+    } catch (error: RuntimeException) {
+        Log.w(TAG, "Mesh permission prompt state unavailable: ${error.javaClass.simpleName}")
+        false
     }
 
     companion object {
@@ -68,6 +105,7 @@ internal class MeshPermissionStatus(
         const val DECLINED = 3
         const val ACTION_REQUEST = "com.weartak.plugin.ditto.action.REQUEST_MESH_PERMISSIONS_V1"
 
+        private const val TAG = "DittoMeshPermissions"
         private const val PREFS = "ditto_mesh_permission_prompt"
         private const val AUTO_PROMPT_CONSUMED = "autoPromptConsumed"
         private val LOCK = Any()

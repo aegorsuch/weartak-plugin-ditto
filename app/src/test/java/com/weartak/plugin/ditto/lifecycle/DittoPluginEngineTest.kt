@@ -525,34 +525,36 @@ class DittoPluginEngineTest {
     fun `invalid host egress record is isolated while runtime failures stay fatal`() {
         val handled = mutableListOf<Any?>()
         val documents = listOf(mapOf("_id" to "bad"), mapOf("_id" to "good"))
-        val rejected = DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }, decode = {
+        val rejected = DittoPluginEngine.forEachIsolatedRecord<Any>("chat", documents, { true }, decode = {
             require(it["_id"] != "bad") { "Missing Ditto chat field" }
             it["_id"]
-        }) { handled += it }
+        }) { handled.add(it) }
         org.junit.Assert.assertEquals(1, rejected)
         org.junit.Assert.assertEquals(listOf<Any?>("good"), handled)
 
         val skipped = mutableListOf<Any?>()
-        org.junit.Assert.assertEquals(0, DittoPluginEngine.forEachIsolatedRecord(
-            "chat", documents, { true }, decode = { null }) { skipped += it })
+        val decodeNothing: (Map<String, Any?>) -> Any? = { null }
+        val keep: (Any) -> Unit = { value -> skipped.add(value) }
+        val nullRejected: Int = DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }, decodeNothing, keep)
+        org.junit.Assert.assertEquals(0, nullRejected)
         org.junit.Assert.assertTrue(skipped.isEmpty())
 
         org.junit.Assert.assertThrows(IllegalStateException::class.java) {
-            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }, decode = { it }) {
+            DittoPluginEngine.forEachIsolatedRecord<Any>("chat", documents, { true }, decode = { it }) {
                 error("Point host unavailable")
             }
         }
         val delivered = mutableListOf<Any?>()
         org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
-            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { true }, decode = { it["_id"] }) {
-                delivered += it
+            DittoPluginEngine.forEachIsolatedRecord<Any>("chat", documents, { true }, decode = { it["_id"] }) {
+                delivered.add(it)
                 throw IllegalArgumentException("host/transport rejected delivery")
             }
         }
         org.junit.Assert.assertEquals(listOf<Any?>("bad"), delivered)
         var valid = true
         org.junit.Assert.assertThrows(IllegalStateException::class.java) {
-            DittoPluginEngine.forEachIsolatedRecord("chat", documents, { valid }, decode = {
+            DittoPluginEngine.forEachIsolatedRecord<Any>("chat", documents, { valid }, decode = {
                 valid = false
                 throw IllegalArgumentException("revoked mid-record")
             }) { }

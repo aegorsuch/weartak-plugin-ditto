@@ -124,14 +124,24 @@ class DittoIdentityActivity : ComponentActivity() {
         // Shared persistent one-shot: the first open (or host launch) prompts; later opens only
         // surface the recoverable "allow" chip. Recomputed from Android's actual grants.
         worker.execute {
-            val automatic = runCatching { meshStatus.claimAutomaticPrompt() }.getOrNull()
-            val missing = runCatching { meshStatus.missingForUserRequest() }.getOrDefault(emptyList())
+            val automatic = meshStatus.claimAutomaticPrompt()
+            val missing = (automatic as? MeshPermissionStatus.AutomaticPrompt.Show)?.permissions
+                ?: meshStatus.missingForUserRequest()
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                meshMissing = missing.isNotEmpty()
-                if (!automatic.isNullOrEmpty() && !permissionRequestInFlight) requestMesh(automatic)
+                if (isFinishing || isDestroyed || permissionRequestInFlight) {
+                    // Claimed but never shown: re-arm so the one-shot is not silently lost.
+                    if (automatic is MeshPermissionStatus.AutomaticPrompt.Show) releaseAutomaticPrompt()
+                    return@runOnUiThread
+                }
+                // Unknown grant state stays recoverable instead of looking like "nothing missing".
+                meshMissing = missing?.isNotEmpty() ?: true
+                if (automatic is MeshPermissionStatus.AutomaticPrompt.Show) requestMesh(automatic.permissions, automatic = true)
             }
         }
+    }
+
+    private fun releaseAutomaticPrompt() {
+        Thread({ meshStatus.releaseAutomaticPrompt() }, "ditto-mesh-permission-release").start()
     }
 
     private fun confirmCustom(input: String) {
@@ -196,22 +206,29 @@ class DittoIdentityActivity : ComponentActivity() {
             return
         }
         worker.execute {
-            val missing = runCatching { meshStatus.missingForUserRequest() }.getOrDefault(emptyList())
+            val missing = meshStatus.missingForUserRequest()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                if (missing == null) {
+                    meshMissing = true
+                    toast(R.string.mesh_permissions_unavailable)
+                    return@runOnUiThread
+                }
                 meshMissing = missing.isNotEmpty()
                 if (missing.isNotEmpty() && !permissionRequestInFlight) requestMesh(missing)
             }
         }
     }
 
-    private fun requestMesh(missing: List<String>) {
+    private fun requestMesh(missing: List<String>, automatic: Boolean = false) {
         permissionRequestInFlight = true
         try {
             requestPermissions(missing.toTypedArray(), REQUEST_MESH_PERMISSIONS)
-        } catch (_: RuntimeException) {
+        } catch (error: RuntimeException) {
             permissionRequestInFlight = false
-            Log.w(TAG, "Mesh permission request unavailable")
+            Log.w(TAG, "Mesh permission request unavailable: ${error.javaClass.simpleName}")
+            if (automatic) releaseAutomaticPrompt()
+            toast(R.string.mesh_permissions_unavailable)
         }
     }
 
@@ -228,7 +245,7 @@ class DittoIdentityActivity : ComponentActivity() {
         // Android no longer shows its dialog once a permission is denied without rationale.
         meshBlocked = denied.isNotEmpty() && denied.none(::shouldShowRequestPermissionRationale)
         meshMissing = denied.isNotEmpty()
-        worker.execute { runCatching { meshStatus.changed() } }
+        worker.execute { meshStatus.changed() }
     }
 
     override fun onDestroy() {

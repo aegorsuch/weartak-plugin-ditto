@@ -101,7 +101,12 @@ internal class DittoPluginBinder(
         identitySummary.snapshot()?.let { statusExtras.putBundle(IDENTITY_SUMMARY_V1, it) }
         if (host != null) {
             PdlModeStatus.current()?.let { statusExtras.putInt(PdlModeStatus.KEY, it) }
-            runCatching(meshPermissions).getOrNull()?.let { statusExtras.putInt(MeshPermissionStatus.KEY, it) }
+            // Absent extra = unknown; host must not prompt or infer grants from it.
+            try {
+                meshPermissions()?.let { statusExtras.putInt(MeshPermissionStatus.KEY, it) }
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Mesh permission status unavailable: ${error.javaClass.simpleName}")
+            }
         }
         return PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
     }
