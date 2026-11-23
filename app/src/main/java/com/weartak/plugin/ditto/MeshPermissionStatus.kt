@@ -26,8 +26,10 @@ internal class MeshPermissionStatus(
     }
 
     /** Current wire value, or null (unknown; host must not act) when grants cannot be read. */
-    fun current(): Int? = synchronized(LOCK) {
-        val missing = missingOrNull() ?: return null
+    fun current(): Int? = synchronized(LOCK) { valueFor(missingOrNull()) }
+
+    private fun valueFor(missing: List<String>?): Int? = synchronized(LOCK) {
+        missing ?: return null
         val consumed = prefs.getBoolean(AUTO_PROMPT_CONSUMED, false)
         when {
             missing.isEmpty() -> {
@@ -78,18 +80,29 @@ internal class MeshPermissionStatus(
 
     /** Call after any permission result or screen resume so the host re-reads [KEY]. */
     fun changed() {
-        publish(current())
+        observe()
     }
 
     /**
      * Host status read: grants changed outside the plugin (e.g. Android Settings, then straight
      * back to the host) are noticed here, so listeners still fire without a plugin screen.
      */
-    fun observe(): Int? = current().also(::publish)
-
-    private fun publish(value: Int?) {
-        val previous = synchronized(LOCK) { lastPublished.also { lastPublished = value } }
-        if (previous != value) listeners.forEach { it() }
+    fun observe(): Int? {
+        // Read and record under one lock so a stale concurrent read cannot overwrite a newer one.
+        val (value, statusChanged, grantsChanged) = synchronized(LOCK) {
+            val missing = missingOrNull()
+            val value = valueFor(missing)
+            val missingSet = missing?.toSet()
+            val status = lastPublished != value
+            // Partial grants keep the wire value (e.g. DECLINED) but can enable a transport.
+            val grants = missingSet != null && missingSet != lastMissing
+            lastPublished = value
+            if (missingSet != null) lastMissing = missingSet
+            Triple(value, status, grants)
+        }
+        if (statusChanged) listeners.forEach { it() }
+        if (grantsChanged) grantListeners.forEach { it() }
+        return value
     }
 
     private fun missingOrNull(): List<String>? = try {
@@ -123,7 +136,9 @@ internal class MeshPermissionStatus(
         private const val AUTO_PROMPT_CONSUMED = "autoPromptConsumed"
         private val LOCK = Any()
         private var lastPublished: Int? = null
+        private var lastMissing: Set<String>? = null
         private val listeners = CopyOnWriteArraySet<() -> Unit>()
+        private val grantListeners = CopyOnWriteArraySet<() -> Unit>()
         internal var factory: ((Context) -> MeshPermissionStatus)? = null
 
         fun forApp(context: Context): MeshPermissionStatus = factory?.invoke(context) ?: MeshPermissionStatus(
@@ -139,6 +154,18 @@ internal class MeshPermissionStatus(
             listeners -= listener
         }
 
-        internal fun resetForTest() = synchronized(LOCK) { lastPublished = null }
+        /** Fires when the set of missing Android grants changes, even if [KEY]'s value does not. */
+        fun addGrantListener(listener: () -> Unit) {
+            grantListeners += listener
+        }
+
+        fun removeGrantListener(listener: () -> Unit) {
+            grantListeners -= listener
+        }
+
+        internal fun resetForTest() = synchronized(LOCK) {
+            lastPublished = null
+            lastMissing = null
+        }
     }
 }

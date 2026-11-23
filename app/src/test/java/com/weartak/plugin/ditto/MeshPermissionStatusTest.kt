@@ -69,6 +69,34 @@ class MeshPermissionStatusTest {
     }
 
     @Test
+    fun `partial grant signals grant listeners without changing published status`() {
+        var statusChanges = 0
+        var grantChanges = 0
+        val statusListener: () -> Unit = { statusChanges++ }
+        val grantListener: () -> Unit = { grantChanges++ }
+        missing = listOf("android.permission.BLUETOOTH_SCAN", "android.permission.NEARBY_WIFI_DEVICES")
+        MeshPermissionStatus.addListener(statusListener)
+        MeshPermissionStatus.addGrantListener(grantListener)
+        try {
+            assertEquals(MeshPermissionStatus.MISSING, status.observe())
+            status.claimAutomaticPrompt()
+            assertEquals(MeshPermissionStatus.DECLINED, status.observe())
+            val before = statusChanges to grantChanges
+
+            missing = listOf("android.permission.NEARBY_WIFI_DEVICES")
+            assertEquals(MeshPermissionStatus.DECLINED, status.observe())
+            assertEquals(before.first, statusChanges)
+            assertEquals(before.second + 1, grantChanges)
+
+            assertEquals(MeshPermissionStatus.DECLINED, status.observe())
+            assertEquals(before.second + 1, grantChanges)
+        } finally {
+            MeshPermissionStatus.removeListener(statusListener)
+            MeshPermissionStatus.removeGrantListener(grantListener)
+        }
+    }
+
+    @Test
     fun `unreadable grants report unknown and never consume the automatic prompt`() {
         val failing = MeshPermissionStatus({ throw SecurityException("hidden") }, prefs)
         assertNull(failing.current())
