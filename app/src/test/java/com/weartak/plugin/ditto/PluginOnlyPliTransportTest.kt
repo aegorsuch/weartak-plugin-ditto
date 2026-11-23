@@ -33,6 +33,7 @@ class PluginOnlyPliTransportTest {
         var unregisterCalls = 0
         var unregister: () -> TransportResultParcel = { TransportResultParcel(TransportResultCode.ACCEPTED) }
         var beforeRegisterReturns: (IPluginTransportCallbackV1) -> Unit = {}
+        var receiveResult: (String?) -> TransportResultParcel = { TransportResultParcel(TransportResultCode.ACCEPTED, it, null) }
         override fun getHostCapabilities() = TransportCapabilitiesParcel()
         override fun registerTransport(capabilities: TransportCapabilitiesParcel, callback: IPluginTransportCallbackV1): TransportResultParcel {
             this.capabilities = capabilities
@@ -46,7 +47,7 @@ class PluginOnlyPliTransportTest {
         }
         override fun receiveMessage(sessionId: String?, channelId: String?, message: TransportMessageParcel?): TransportResultParcel {
             received.add(Triple(sessionId, channelId, message))
-            return TransportResultParcel(TransportResultCode.ACCEPTED, sessionId, null)
+            return receiveResult(sessionId)
         }
         override fun reportDelivery(sessionId: String?, delivery: TransportDeliveryParcel): TransportResultParcel {
             if (failReport) throw RemoteException("synthetic failure")
@@ -117,6 +118,57 @@ class PluginOnlyPliTransportTest {
             assertEquals(1_700_000_000_000L, message?.sentAtEpochMillis)
         } finally {
             transport.close()
+        }
+    }
+
+    @Test
+    fun `host unsupported CoT is a per-document decline that keeps the session`() {
+        val host = Host()
+        val failures = AtomicInteger()
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true }, { _, _ -> fail("Unexpected host-to-plugin publish") },
+            { failures.incrementAndGet() },
+        )
+        try {
+            transport.register()
+            host.receiveResult = { TransportResultParcel(TransportResultCode.UNSUPPORTED) }
+            transport.sendCot("<event uid='chat-1'/>", "peer", "Peer", "chat-1", 1L) { true }
+            host.receiveResult = { TransportResultParcel(TransportResultCode.ACCEPTED, it, null) }
+            transport.sendCot("<event uid='chat-2'/>", "peer", "Peer", "chat-2", 2L) { true }
+
+            assertEquals(2, host.received.size)
+            assertEquals(0, failures.get())
+            assertEquals(0, host.unregisterCalls)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `host session auth and transport rejections still fail CoT dispatch`() {
+        val rejections = listOf<(String?) -> TransportResultParcel>(
+            { TransportResultParcel(TransportResultCode.INACTIVE_SESSION) },
+            { TransportResultParcel(TransportResultCode.UNAUTHORIZED) },
+            { TransportResultParcel(TransportResultCode.UNAVAILABLE) },
+            { TransportResultParcel(TransportResultCode.LIMIT_EXCEEDED) },
+            { TransportResultParcel(TransportResultCode.INVALID_REQUEST) },
+            { TransportResultParcel(TransportResultCode.ACCEPTED, "other-session", null) },
+        )
+        for (rejection in rejections) {
+            val host = Host()
+            val transport = PluginOnlyPliTransport(
+                host, 123, { true }, { true }, { _, _ -> fail("Unexpected host-to-plugin publish") }, {},
+            )
+            try {
+                transport.register()
+                host.receiveResult = rejection
+                val error = assertThrows(IllegalStateException::class.java) {
+                    transport.sendCot("<event uid='chat-1'/>", "peer", "Peer", "chat-1", 1L) { true }
+                }
+                assertEquals("CoT dispatch unavailable", error.message)
+            } finally {
+                transport.close()
+            }
         }
     }
 
