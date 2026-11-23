@@ -31,6 +31,7 @@ class PluginOnlyPliTransportTest {
         val deliveries = LinkedBlockingQueue<TransportDeliveryParcel>()
         val received = LinkedBlockingQueue<Triple<String?, String?, TransportMessageParcel?>>()
         var failReport = false
+        var onDelivery: (TransportDeliveryParcel) -> Unit = {}
         var unregisterCalls = 0
         var unregister: () -> TransportResultParcel = { TransportResultParcel(TransportResultCode.ACCEPTED) }
         var beforeRegisterReturns: (IPluginTransportCallbackV1) -> Unit = {}
@@ -53,6 +54,7 @@ class PluginOnlyPliTransportTest {
         override fun reportDelivery(sessionId: String?, delivery: TransportDeliveryParcel): TransportResultParcel {
             if (failReport) throw RemoteException("synthetic failure")
             deliveries.add(delivery)
+            onDelivery(delivery)
             return TransportResultParcel(TransportResultCode.ACCEPTED)
         }
     }
@@ -316,6 +318,87 @@ class PluginOnlyPliTransportTest {
             val next = host.deliveries.poll(5, TimeUnit.SECONDS)
             assertEquals("two", next?.messageId)
             assertEquals(TransportDeliveryStage.CHANNEL_SUBMITTED, next?.stage)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `host dispatching next message inside terminal report is admitted without fencing session`() {
+        val host = Host()
+        val executor = Executors.newSingleThreadExecutor()
+        val published = AtomicInteger()
+        val fenced = AtomicInteger()
+        val secondStarted = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        val nested = LinkedBlockingQueue<Int>()
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true }, { _, _ -> fail("Unexpected PLI publish") },
+            { fenced.incrementAndGet() }, executor, now = { 1_000 },
+            publishHostCot = { _, _, _, valid ->
+                check(valid())
+                if (published.incrementAndGet() == 2) {
+                    secondStarted.countDown()
+                    releaseSecond.await(5, TimeUnit.SECONDS)
+                }
+            },
+        )
+        host.onDelivery = {
+            if (it.messageId == "alert") nested.add(host.callback.sendMessage(request("point")).code)
+        }
+        try {
+            transport.register()
+            ShadowBinder.setCallingUid(123)
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request("alert")).code)
+            val first = host.deliveries.poll(5, TimeUnit.SECONDS)
+            assertEquals("alert", first?.messageId)
+            assertEquals(TransportDeliveryStage.CHANNEL_SUBMITTED, first?.stage)
+            assertEquals(TransportResultCode.ACCEPTED, nested.poll(5, TimeUnit.SECONDS))
+            assertTrue(secondStarted.await(5, TimeUnit.SECONDS))
+            // The finished alert's completion must not have cleared the reentrantly admitted point.
+            assertEquals(TransportResultCode.UNAVAILABLE, host.callback.cancelMessage("session", "point").code)
+            releaseSecond.countDown()
+            val next = host.deliveries.poll(5, TimeUnit.SECONDS)
+            assertEquals("point", next?.messageId)
+            assertEquals(TransportDeliveryStage.CHANNEL_SUBMITTED, next?.stage)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertTrue(host.deliveries.isEmpty())
+            assertEquals(2, published.get())
+            assertEquals(0, fenced.get())
+        } finally {
+            releaseSecond.countDown()
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `reentrantly admitted message is fenced when terminal report fails`() {
+        val host = Host()
+        val executor = Executors.newSingleThreadExecutor()
+        val published = AtomicInteger()
+        val failed = CountDownLatch(1)
+        val nested = LinkedBlockingQueue<Int>()
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true }, { _, _ -> fail("Unexpected PLI publish") },
+            { failed.countDown() }, executor, now = { 1_000 },
+            publishHostCot = { _, _, _, _ -> published.incrementAndGet() },
+        )
+        host.onDelivery = {
+            if (it.messageId == "alert") {
+                nested.add(host.callback.sendMessage(request("point")).code)
+                throw RemoteException("synthetic report loss")
+            }
+        }
+        try {
+            transport.register()
+            ShadowBinder.setCallingUid(123)
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request("alert")).code)
+            assertEquals(TransportResultCode.ACCEPTED, nested.poll(5, TimeUnit.SECONDS))
+            assertTrue(failed.await(5, TimeUnit.SECONDS))
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(1, published.get())
+            assertEquals(listOf("alert"), host.deliveries.map { it.messageId })
+            assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request("next")).code)
         } finally {
             transport.close()
         }

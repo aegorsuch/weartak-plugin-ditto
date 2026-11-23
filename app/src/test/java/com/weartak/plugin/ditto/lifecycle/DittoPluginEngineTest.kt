@@ -395,6 +395,77 @@ class DittoPluginEngineTest {
     }
 
     @Test
+    fun `host alert activation and cancellation write only through live session and surface failures`() {
+        var config = DittoTransportConfig::class.java.getConstructor().newInstance()
+        val groups = PrivateGroups.open(MemoryBlob(), SecretKeySpec(ByteArray(32) { 1 }, "AES"))
+        val engine = DittoPluginEngine(
+            Runtime(), { config }, { config = it }, { },
+            DittoTrackWriter(groups) { error("Alert CoT must not publish as PLI") },
+            { metadata },
+        )
+        val written = mutableListOf<Pair<String, Map<String, Any?>>>()
+        var failNext = false
+        val writer = com.weartak.plugin.ditto.document.DittoContentWriter(groups) { collection, document ->
+            if (failNext) {
+                failNext = false
+                throw IllegalStateException("synthetic native write failure")
+            }
+            written += collection to document
+            val id = DittoDocumentId(checkNotNull(document["_id"]) as String)
+            TrackWriteReceipt(id, listOf(DittoWriteTransactionResult.Inserted(id, collection)))
+        }
+        DittoPluginEngine::class.java.getDeclaredField("contentWriter").apply { isAccessible = true }
+            .set(engine, writer)
+        fun alert(type: String, detail: String, lat: String = "38.0") = """
+            <event version="2.0" uid="alert-1" type="$type" time="2023-11-14T22:13:20Z"
+                start="2023-11-14T22:13:20Z" stale="2023-11-14T22:14:30Z" how="h-e" access="Undefined">
+              <point lat="$lat" lon="-77.0" hae="0.0" ce="5.0" le="7.0"/>
+              <detail>$detail</detail>
+            </event>
+        """.trimIndent()
+        val activate = alert(
+            "b-a-o-tbl",
+            "<link uid=\"watch\" type=\"a-f-G-U-C\" relation=\"p-p\"/>" +
+                "<contact callsign=\"SENDER\"/><emergency type=\"911 Alert\">SENDER</emergency>",
+        )
+        val cancel = alert("b-a-o-can", "<emergency cancel=\"true\">SENDER</emergency>")
+
+        assertThrows(IllegalStateException::class.java) {
+            engine.publishHostCot(activate, "watch", "Host Sender", { true })
+        }
+        engine.initializeTransport("watch")
+
+        assertThrows(IllegalStateException::class.java) {
+            engine.publishHostCot(activate, "watch", "Host Sender", { false })
+        }
+        assertThrows(HostCotRejectedException::class.java) {
+            engine.publishHostCot(activate, " ", "Host Sender", { true })
+        }
+        assertThrows(HostCotRejectedException::class.java) {
+            engine.publishHostCot(alert("b-a-o-tbl", "", lat = "north"), "watch", "Host Sender", { true })
+        }
+        var checks = 0
+        assertThrows(IllegalStateException::class.java) {
+            engine.publishHostCot(activate, "watch", "Host Sender", { ++checks == 1 })
+        }
+        assertTrue(written.isEmpty())
+
+        failNext = true
+        assertThrows(IllegalStateException::class.java) {
+            engine.publishHostCot(activate, "watch", "Host Sender", { true })
+        }
+        assertTrue(written.isEmpty())
+
+        engine.publishHostCot(activate, "watch", "Host Sender", { true })
+        engine.publishHostCot(cancel, "watch", "Host Sender", { true })
+        assertEquals(listOf("alert", "alert"), written.map { it.first })
+        assertEquals(listOf("b-a-o-tbl", "b-a-o-can"), written.map { it.second["w"] })
+        assertEquals(listOf("alert-1", "alert-1"), written.map { it.second["_id"] })
+        assertTrue(written.all { it.second["AuthorId"] == "watch" && it.second["authorCs"] == "Host Sender" })
+        assertTrue((written[1].second["r"] as String).contains("cancel"))
+    }
+
+    @Test
     fun `host UID configures core-style device name and fences PLI identity`() {
         var config = DittoTransportConfig::class.java.getConstructor().newInstance()
         var deviceName = ""
