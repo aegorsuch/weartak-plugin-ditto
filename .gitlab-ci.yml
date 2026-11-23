@@ -69,6 +69,8 @@ plugin_tests:
 signed_default_branch_build:
   extends: [.gradle_image, .artifactory_credentials]
   stage: build
+  # Starts with plugin_tests on protected main; consumers must still wait for full pipeline success.
+  needs: []
   environment:
     name: signed-plugin-build
     action: prepare
