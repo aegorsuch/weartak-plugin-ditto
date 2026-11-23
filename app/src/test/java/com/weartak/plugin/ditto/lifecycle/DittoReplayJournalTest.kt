@@ -71,7 +71,7 @@ class DittoReplayJournalTest {
     @Test
     fun fullJournalPrunesExpiredEntriesAndRejectsWhenStillFull() {
         val journal = DittoReplayJournal(preferences(), maxEntries = 2)
-        journal.record(document("a", stale = now - 1), false)
+        journal.record(document("a", time = now - 2, stale = now - 1), false)
         journal.record(document("b", stale = now + 60_000L), false)
         assertTrue(journal.shouldOffer(document("c"), false, now))
         journal.record(document("c"), false)
@@ -120,12 +120,50 @@ class DittoReplayJournalTest {
         assertFalse(journal.shouldOffer(malformed.copy(time = now + 1), false, now))
         assertFalse(journal.shouldOffer(wrongType.copy(time = now + 1), false, now))
         assertThrows(IllegalStateException::class.java) { journal.record(malformed, false) }
-        journal.record(document("a", stale = now - 1), false)
+        journal.record(document("a", time = now - 2, stale = now - 1), false)
         assertTrue(journal.shouldOffer(document("b"), false, now))
         journal.record(document("b"), false)
         assertThrows(IllegalArgumentException::class.java) { journal.shouldOffer(document("c"), false, now) }
         assertEquals("not-a-watermark", prefs.getString(malformed.key, null))
         assertEquals(7L, prefs.all[wrongType.key])
+    }
+
+    @Test
+    fun semanticallyInvalidWatermarksAndKeysAreCorruptNotHistory() {
+        val prefs = preferences()
+        val fingerprint = document().fingerprint
+        val invalid = listOf(
+            "-1:0:x", "-1:$now:$fingerprint", "0:$now:$fingerprint", "+$now:$now:$fingerprint",
+            "0$now:$now:$fingerprint", "$now:${now - 1}:$fingerprint", "$now:253402300800000:$fingerprint",
+            "$now:$now:${fingerprint.uppercase()}", "$now:$now:${fingerprint.dropLast(1)}", "$now:$now:$fingerprint:x",
+            "$now:$now:", "$now:$now:${"g".repeat(64)}",
+        ).mapIndexed { index, value -> document("invalid-$index") to value }
+        val editor = prefs.edit()
+        invalid.forEach { (doc, value) -> editor.putString(doc.key, value) }
+        editor.putString("not-a-digest-key", "$now:$now:$fingerprint").commit()
+        val journal = DittoReplayJournal(prefs, maxEntries = invalid.size + 3)
+        invalid.forEach { (doc, _) ->
+            assertFalse(journal.shouldOffer(doc.copy(time = now + 1, stale = now + 2), false, now + 10_000L))
+        }
+        journal.record(document("valid"), false)
+        assertTrue(journal.shouldOffer(document("fresh"), false, now))
+        journal.record(document("fresh"), false)
+        assertThrows(IllegalArgumentException::class.java) { journal.shouldOffer(document("full"), false, now) }
+        // Once valid history expires it is pruned, but corrupt entries are retained and still count toward capacity.
+        assertTrue(journal.shouldOffer(document("full"), false, now + 10_000_000L))
+        assertNull(prefs.getString(document("valid").key, null))
+        invalid.forEach { (doc, value) -> assertEquals(value, prefs.getString(doc.key, null)) }
+        assertEquals("$now:$now:$fingerprint", prefs.getString("not-a-digest-key", null))
+    }
+
+    @Test
+    fun validWatermarkFromPriorRecordIsReadAsHistory() {
+        val prefs = preferences()
+        val event = document()
+        prefs.edit().putString(event.key, "$now:${now + 60_000L}:${event.fingerprint}").commit()
+        val journal = DittoReplayJournal(prefs)
+        assertFalse(journal.shouldOffer(event.copy(time = now - 1), false, now))
+        assertTrue(journal.shouldOffer(event.copy(time = now + 1), false, now))
     }
 
     @Test

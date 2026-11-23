@@ -16,6 +16,10 @@ import java.util.WeakHashMap
  * Fails closed: a corrupt or wrong-type persisted entry blocks its document key and is never pruned, and a failed
  * commit latches the store unusable for the process, because SharedPreferences may already hold the uncommitted
  * value in memory and would otherwise report it as durable to a later journal.
+ *
+ * The commit-failure latch is process-only. A failed disk commit cannot prove durable fencing across a process
+ * restart: after restart the store reloads whatever reached disk, so a revision whose watermark was never persisted
+ * may be offered again. Hosts must therefore still deduplicate by message identity; this journal only bounds replay.
  */
 internal class DittoReplayJournal(
     private val journal: SharedPreferences,
@@ -28,7 +32,7 @@ internal class DittoReplayJournal(
     init {
         requireUsable()
         journal.all.forEach { (key, value) ->
-            if (value is String && parse(value) != null) watermarks[key] = value else corrupt += key
+            if (KEY.matches(key) && value is String && parse(value) != null) watermarks[key] = value else corrupt += key
         }
         if (corrupt.isNotEmpty()) Log.w(TAG, "Ditto replay journal has ${corrupt.size} unreadable entries; blocking them")
     }
@@ -61,6 +65,7 @@ internal class DittoReplayJournal(
         val previous = parse(watermarks[key])
         val retainUntil = maxOf(document.stale, previous?.retainUntil ?: document.stale)
         val watermark = "${document.time}:$retainUntil:${document.fingerprint}"
+        check(parse(watermark) != null) { "Ditto replay watermark invalid" }
         commit { putString(key, watermark) }
         watermarks[key] = watermark
         seen[key] = expired
@@ -91,15 +96,20 @@ internal class DittoReplayJournal(
 
     private class Watermark(val time: Long, val retainUntil: Long, val fingerprint: String)
 
+    /** Accepts only what [record] writes for a decoded document: canonical in-range times and a SHA-256 fingerprint. */
     private fun parse(value: String?): Watermark? {
-        val parts = value?.split(':', limit = 3) ?: return null
-        val time = parts.getOrNull(0)?.toLongOrNull() ?: return null
-        val retainUntil = parts.getOrNull(1)?.toLongOrNull() ?: return null
-        return Watermark(time, retainUntil, parts.getOrNull(2) ?: return null)
+        val match = WATERMARK.matchEntire(value ?: return null) ?: return null
+        val time = match.groupValues[1].toLong()
+        val retainUntil = match.groupValues[2].toLong()
+        if (time > MAX_TIMESTAMP || retainUntil < time || retainUntil > MAX_TIMESTAMP) return null
+        return Watermark(time, retainUntil, match.groupValues[3])
     }
 
     companion object {
         private const val TAG = "DittoReplayJournal"
+        private const val MAX_TIMESTAMP = 253_402_300_799_999L
+        private val KEY = Regex("[0-9a-f]{64}")
+        private val WATERMARK = Regex("([1-9][0-9]{0,14}):([1-9][0-9]{0,14}):([0-9a-f]{64})")
         private val failedStores: MutableSet<SharedPreferences> = Collections.synchronizedSet(
             Collections.newSetFromMap(WeakHashMap()))
         const val MAX_ENTRIES = 8192
