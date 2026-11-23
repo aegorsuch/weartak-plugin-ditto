@@ -2,6 +2,7 @@
 package com.weartak.plugin.ditto
 
 import android.os.RemoteException
+import com.weartak.plugin.ditto.lifecycle.HostCotRejectedException
 import com.weartak.plugin.sdk.transport.TransportContract
 import com.weartak.plugin.sdk.transport.TransportDeliveryStage
 import com.weartak.plugin.sdk.transport.TransportPayloadKind
@@ -286,6 +287,73 @@ class PluginOnlyPliTransportTest {
             assertEquals(TransportDeliveryStage.FAILED, host.deliveries.poll(5, TimeUnit.SECONDS)?.stage)
             assertTrue(failed.await(5, TimeUnit.SECONDS))
             assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request("two")).code)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `pre-effect host CoT rejection reports failed but keeps session`() {
+        val host = Host()
+        val attempts = AtomicInteger()
+        val executor = Executors.newSingleThreadExecutor()
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true }, { _, _ -> fail("Unexpected publish") },
+            { fail("Pre-effect rejection must not fence session") }, executor, now = { 1_000 },
+            publishHostCot = { _, _, _, _ ->
+                if (attempts.incrementAndGet() == 1) {
+                    throw HostCotRejectedException("alert", IllegalArgumentException("synthetic"))
+                }
+            },
+        )
+        try {
+            transport.register()
+            ShadowBinder.setCallingUid(123)
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request()).code)
+            assertEquals(TransportDeliveryStage.FAILED, host.deliveries.poll(5, TimeUnit.SECONDS)?.stage)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request("two")).code)
+            val next = host.deliveries.poll(5, TimeUnit.SECONDS)
+            assertEquals("two", next?.messageId)
+            assertEquals(TransportDeliveryStage.CHANNEL_SUBMITTED, next?.stage)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `pre-effect rejection whose report fails still fences session`() {
+        val host = Host().apply { failReport = true }
+        val failed = CountDownLatch(1)
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { true }, { _, _ -> }, { failed.countDown() }, now = { 1_000 },
+            publishHostCot = { _, _, _, _ -> throw HostCotRejectedException("parse", null) },
+        )
+        try {
+            transport.register()
+            ShadowBinder.setCallingUid(123)
+            assertEquals(TransportResultCode.ACCEPTED, host.callback.sendMessage(request()).code)
+            assertTrue(failed.await(5, TimeUnit.SECONDS))
+            assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.sendMessage(request("two")).code)
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun `cancel after connection loss is inactive for host and unauthorized for others`() {
+        val host = Host()
+        val connected = java.util.concurrent.atomic.AtomicBoolean(true)
+        val transport = PluginOnlyPliTransport(
+            host, 123, { true }, { connected.get() }, { _, _ -> }, {}, now = { 1_000 },
+        )
+        try {
+            transport.register()
+            connected.set(false)
+            ShadowBinder.setCallingUid(123)
+            assertEquals(TransportResultCode.INACTIVE_SESSION, host.callback.cancelMessage("session", "one").code)
+            ShadowBinder.setCallingUid(456)
+            assertEquals(TransportResultCode.UNAUTHORIZED, host.callback.cancelMessage("session", "one").code)
         } finally {
             transport.close()
         }

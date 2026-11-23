@@ -3,6 +3,7 @@ package com.weartak.plugin.ditto
 
 import android.os.Binder
 import android.util.Log
+import com.weartak.plugin.ditto.lifecycle.HostCotRejectedException
 import com.weartak.plugin.sdk.transport.TransportContract
 import com.weartak.plugin.sdk.transport.TransportDeliveryStage
 import com.weartak.plugin.sdk.transport.TransportPayloadKind
@@ -113,7 +114,7 @@ internal class PluginOnlyPliTransport(
         }
 
         override fun cancelMessage(sessionId: String?, messageId: String?): TransportResultParcel {
-            if (!authorized()) return result(TransportResultCode.UNAUTHORIZED)
+            if (Binder.getCallingUid() != hostUid || !trusted()) return result(TransportResultCode.UNAUTHORIZED)
             synchronized(lock) {
                 val active = session ?: return result(TransportResultCode.INACTIVE_SESSION)
                 if (closed || sessionId != active.sessionId || !connectionValid()) {
@@ -291,6 +292,9 @@ internal class PluginOnlyPliTransport(
                 item.retiredBeforeEffect && !item.effectStarted
             }
             if (harmlessRetirement) return
+            if (error is HostCotRejectedException && !effectCompleted && !reportAttempted && declineBeforeEffect(item, error)) {
+                return
+            }
             val completedRetirement = synchronized(lock) {
                 closed && item.effectStarted && effectCompleted
             }
@@ -308,9 +312,27 @@ internal class PluginOnlyPliTransport(
             }
             synchronized(lock) { drainUncertain = true }
             if (error is InterruptedException) Thread.currentThread().interrupt()
-            Log.w(TAG, "PLI transport failed; reconnect required")
+            Log.w(TAG, "PLI transport failed; reconnect required: ${error.javaClass.simpleName}")
             fail()
         }
+    }
+
+    /**
+     * Validation refused the host document before any write, so the session stays healthy. V1 has no
+     * "not applied" stage; FAILED remains ambiguous to the host. Any report problem falls back to fencing.
+     */
+    private fun declineBeforeEffect(item: Pending, error: HostCotRejectedException): Boolean {
+        Log.w(TAG, "Host CoT rejected before effect: stage=${error.stage} " +
+            "cause=${error.cause?.javaClass?.simpleName}")
+        try {
+            reportDelivery(item, TransportDeliveryStage.FAILED)
+        } catch (reportError: Exception) {
+            error.addSuppressed(reportError)
+            if (reportError is InterruptedException) Thread.currentThread().interrupt()
+            return false
+        }
+        synchronized(lock) { if (pending === item) pending = null }
+        return true
     }
 
     private fun reportDelivery(item: Pending, stage: Int) {

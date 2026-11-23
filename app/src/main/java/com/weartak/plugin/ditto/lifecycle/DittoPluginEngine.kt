@@ -123,14 +123,16 @@ internal class DittoPluginEngine(
         valid: () -> Boolean,
     ) {
         check(websocketUrls != null && valid()) { "Ditto session unavailable" }
-        val event = DittoCotXml.parseEvent(xml)
+        val event = rejectBeforeEffect("parse") { DittoCotXml.parseEvent(xml) }
         val type = event.getAttribute("type")
         val uid = senderUid?.takeIf(String::isNotBlank)
-            ?: throw IllegalArgumentException("CoT sender identity unavailable")
+            ?: throw HostCotRejectedException("sender", null)
         when {
             type == "b-t-f" -> checkNotNull(contentWriter).publishChat(xml, metadata().peerKey, uid, valid)
             type.startsWith("b-a-") -> {
-                val input = alertInput(event, xml, uid, senderCallsign)
+                val input = rejectBeforeEffect("alert") {
+                    alertInput(event, xml, uid, senderCallsign).also { DittoMapDocument.encode(it) }
+                }
                 checkNotNull(contentWriter).publishAlert(input, uid, valid)
             }
             type == "t-x-d-d" -> {
@@ -316,7 +318,11 @@ internal class DittoPluginEngine(
         }
     }
 
-    private fun alertInput(event: Element, xml: String, senderUid: String, fallbackCallsign: String?): DittoMapDocument.Input {
+    /**
+     * Author identity comes from the host-authenticated sender, not the event. Core emergency events encode
+     * `contact callsign` as "callsign&#10;description", so only its first line is usable as an event label.
+     */
+    internal fun alertInput(event: Element, xml: String, senderUid: String, senderCallsign: String?): DittoMapDocument.Input {
         val point = single(event, "point")
         val contact = event.getElementsByTagName("contact").item(0) as? Element
         fun number(name: String) = point.getAttribute(name).toDoubleOrNull()
@@ -326,9 +332,9 @@ internal class DittoPluginEngine(
             collection = DittoMapDocument.Collection.ALERT,
             uid = event.getAttribute("uid"),
             authorUid = senderUid,
-            authorCallsign = contact?.getAttribute("callsign")?.takeIf(String::isNotBlank)
-                ?: fallbackCallsign?.takeIf(String::isNotBlank) ?: senderUid,
-            eventCallsign = contact?.getAttribute("callsign"),
+            authorCallsign = senderCallsign?.takeIf(String::isNotBlank) ?: senderUid,
+            eventCallsign = contact?.getAttribute("callsign")
+                ?.substringBefore('\n')?.substringBefore('\r')?.trim()?.takeIf(String::isNotEmpty),
             peerKey = metadata().peerKey,
             timeMillis = java.time.Instant.parse(event.getAttribute("time")).toEpochMilli(),
             staleMillis = java.time.Instant.parse(event.getAttribute("stale")).toEpochMilli(),
@@ -343,6 +349,13 @@ internal class DittoPluginEngine(
             type = event.getAttribute("type"),
         )
     }
+
+    private inline fun <T> rejectBeforeEffect(stage: String, block: () -> T): T =
+        try {
+            block()
+        } catch (error: IllegalArgumentException) {
+            throw HostCotRejectedException(stage, error)
+        }
 
     private fun single(parent: Element, name: String): Element {
         val nodes = parent.getElementsByTagName(name)
