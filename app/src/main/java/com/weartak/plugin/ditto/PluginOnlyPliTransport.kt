@@ -224,8 +224,16 @@ internal class PluginOnlyPliTransport(
                 check(connectionValid() && valid())
                 host.receiveMessage(active.sessionId, CHANNEL, message)
             }
-            check(result.code == TransportResultCode.ACCEPTED && result.sessionId == active.sessionId) {
-                "CoT dispatch unavailable"
+            // Host declined this document after its auth/session checks (ignored or unsupported CoT, channel or kind).
+            // Not a delivery or session-health claim; later calls still re-check the session, other codes fence it.
+            if (result.code == TransportResultCode.UNSUPPORTED) {
+                Log.w(TAG, "Host declined Ditto CoT: code=${result.code}")
+                return
+            }
+            if (result.code != TransportResultCode.ACCEPTED || result.sessionId != active.sessionId) {
+                Log.w(TAG, "CoT dispatch rejected: code=${result.code} " +
+                    "session=${if (result.sessionId == active.sessionId) "match" else "mismatch"}")
+                throw IllegalStateException("CoT dispatch unavailable")
             }
         } finally {
             calls.shutdown()
