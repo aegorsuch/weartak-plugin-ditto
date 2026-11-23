@@ -183,6 +183,7 @@ class DittoPluginEngineTest {
             }
         }
         assertThrows(IllegalStateException::class.java) { engine.publish(xml) }
+        assertThrows(IllegalStateException::class.java) { engine.setBluetoothLe(true) }
         assertEquals(0, metadataReads)
         engine.initializeTransport("watch")
         assertEquals("Twatch", deviceName)
@@ -197,6 +198,15 @@ class DittoPluginEngineTest {
         assertEquals(2, writes)
         engine.updateNetwork(true, true, true)
         assertEquals(setOf("wss://example.invalid/sync"), config.connect.websocketUrls)
+        val beforeBle = writes
+        engine.setBluetoothLe(true)
+        engine.setBluetoothLe(true)
+        assertEquals(beforeBle + 1, writes)
+        engine.updateNetwork(true, false, true)
+        assertTrue("network updates preserve discovery-owned BLE", config.peerToPeer.bluetoothLe.enabled)
+        engine.setBluetoothLe(false)
+        assertFalse(config.peerToPeer.bluetoothLe.enabled)
+        assertTrue(config.peerToPeer.wifiAware.enabled)
         engine.publish(xml)
         engine.publish(xml)
         assertEquals(2, trackWrites)

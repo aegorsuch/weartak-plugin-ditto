@@ -115,20 +115,97 @@ class DittoLiveSubscriptionsTest {
     }
 
     @Test
-    fun `oversized snapshot fails closed without routing`() {
+    fun `oversized snapshot is rejected without routing and observation continues`() {
         val backend = Backend()
-        val failure = CountDownLatch(1)
+        val failures = AtomicInteger()
+        val routed = CountDownLatch(1)
+        val advanced = CountDownLatch(3)
         val live = DittoLiveSubscriptions(
             backend::subscribe, backend::observe,
-            { _, _, _ -> fail("Oversized snapshot routed") },
-            { true }, { failure.countDown() },
+            { _, documents, _ -> assertEquals(1, documents.size); routed.countDown() },
+            { true }, { failures.incrementAndGet() },
         )
         live.start()
-        val snapshot = Snapshot(List(4097) { emptyMap() })
-        checkNotNull(backend.callbacks["alert"])(snapshot) { fail("Oversized snapshot advanced") }
-        assertTrue(failure.await(5, TimeUnit.SECONDS))
-        assertFalse(live.awaitClosed(5_000))
-        assertTrue(snapshot.closed)
+        val tooMany = Snapshot(List(4097) { emptyMap() })
+        val tooMuchText = Snapshot(listOf(mapOf("msg" to "x".repeat(2 * 1024 * 1024 + 1))))
+        val normal = Snapshot(listOf(mapOf("_id" to "synthetic")))
+        val alert = checkNotNull(backend.callbacks["alert"])
+        alert(tooMany) { advanced.countDown() }
+        alert(tooMuchText) { advanced.countDown() }
+        alert(normal) { advanced.countDown() }
+        assertTrue(advanced.await(5, TimeUnit.SECONDS))
+        assertTrue(routed.await(5, TimeUnit.SECONDS))
+        assertTrue(tooMany.closed && tooMuchText.closed && normal.closed)
+        assertEquals(0, failures.get())
+        live.close()
+        assertTrue(live.awaitClosed(5_000))
+    }
+
+    @Test
+    fun `sensitive documents are locally evicted even from rejected snapshots`() {
+        val backend = Backend()
+        val evicted = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        val failures = AtomicInteger()
+        val advanced = CountDownLatch(2)
+        val routed = mutableListOf<Int>()
+        val sensitive = mapOf("_id" to "synthetic-chat", "msg" to "#WearTAKCommand enrollServer synthetic")
+        val encoded = mapOf("_id" to 7, "r" to "<detail><remarks>&#35;weartakcommand enrollserver</remarks></detail>")
+        val live = DittoLiveSubscriptions(
+            backend::subscribe, backend::observe,
+            { _, documents, _ -> routed += documents.size },
+            { true }, { failures.incrementAndGet() },
+            evict = { collection, query ->
+                evicted += collection to query
+                if (query.contains("7")) throw IllegalStateException("synthetic eviction failure")
+            },
+        )
+        live.start()
+        val chat = checkNotNull(backend.callbacks["chat"])
+        chat(Snapshot(listOf(sensitive, mapOf("_id" to "benign", "msg" to "hello"), encoded))) { advanced.countDown() }
+        chat(Snapshot(List(4097) { mapOf("_id" to "bulk-$it") } + sensitive)) { advanced.countDown() }
+        assertTrue(advanced.await(5, TimeUnit.SECONDS))
+        live.close()
+        assertTrue(live.awaitClosed(5_000))
+        assertEquals(
+            listOf(
+                "chat" to "_id == \"synthetic-chat\"", "chat" to "_id == 7", "chat" to "_id == \"synthetic-chat\"",
+            ),
+            evicted.toList(),
+        )
+        assertEquals(listOf(3), routed)
+        assertEquals(0, failures.get())
+    }
+
+    @Test
+    fun `chat retention evicts locally once per persisted day before subscribing`() {
+        val prefs = org.robolectric.RuntimeEnvironment.getApplication()
+            .getSharedPreferences("synthetic-retention-${java.util.UUID.randomUUID()}", android.content.Context.MODE_PRIVATE)
+        val gate = DittoChatRetentionGate(prefs)
+        fun run(now: Long, retention: DittoLiveSubscriptions.Retention): List<String> {
+            val backend = Backend()
+            val events = mutableListOf<String>()
+            val live = DittoLiveSubscriptions(
+                { query -> events += "subscribe"; backend.subscribe(query) }, backend::observe,
+                { _, _, _ -> }, { true }, { fail("Unexpected failure") }, now = { now },
+                evict = { collection, query -> events += "evict $collection $query" },
+                retention = retention,
+            )
+            live.start()
+            live.close()
+            assertTrue(live.awaitClosed(5_000))
+            return events
+        }
+        val day = 86_400_000L
+        val first = run(100 * day, gate)
+        assertEquals("evict chat o <= ${100 * day} || b <= ${99 * day}", first.first())
+        assertEquals(4, first.count { it == "subscribe" })
+        assertTrue(run(100 * day + day - 1, gate).none { it.startsWith("evict") })
+        assertEquals(1, run(101 * day, gate).count { it.startsWith("evict") })
+        val unpersisted = object : DittoLiveSubscriptions.Retention {
+            override fun due(now: Long) = true
+            override fun record(now: Long) = false
+        }
+        assertTrue(run(200 * day, unpersisted).none { it.startsWith("evict") })
     }
 
     @Test

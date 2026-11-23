@@ -51,6 +51,10 @@ internal class DittoPluginEngine(
     private var groups: PrivateGroups? = null
     private var hostSubscriptions: DittoLiveSubscriptions? = null
     private val sentPointRevisions = mutableMapOf<String, String>()
+    internal var replayJournal: DittoReplayJournal? = null
+    internal var now: () -> Long = System::currentTimeMillis
+    internal var blePresence: DittoBlePresence? = null
+    internal var chatRetention: DittoLiveSubscriptions.Retention? = null
 
     internal fun configurePointEgress(
         ledger: DittoPointLedger,
@@ -93,6 +97,16 @@ internal class DittoPluginEngine(
             config.connect.websocketUrls.toSet(),
         )
         if (before != after) writeTransport(config)
+    }
+
+    /** BLE starts disabled at [initializeTransport]; only bounded discovery toggles it. */
+    @Synchronized
+    fun setBluetoothLe(enabled: Boolean) {
+        checkNotNull(websocketUrls) { "Transport not initialized" }
+        val config = readTransport().clone()
+        if (config.peerToPeer.bluetoothLe.enabled == enabled) return
+        config.peerToPeer.bluetoothLe.enabled = enabled
+        writeTransport(config)
     }
 
     @Synchronized
@@ -154,6 +168,21 @@ internal class DittoPluginEngine(
         }
     }
 
+    internal fun pointChanges(): kotlinx.coroutines.flow.Flow<Long>? = pointLedger?.changes
+
+    @Synchronized
+    fun hasRetryablePoints(): Boolean = websocketUrls != null && pointLedger?.hasRetryablePending() == true
+
+    /** Per-record failures are contained; uncertain native outcomes are refused by the ledger. */
+    @Synchronized
+    fun retryPendingPoints() {
+        check(websocketUrls != null) { "Transport not initialized" }
+        val ledger = pointLedger ?: return
+        ledger.retry(checkNotNull(pointWriter)::write) {
+            android.util.Log.w("DittoPluginEngine", "Point retry deferred: ${it.javaClass.simpleName}")
+        }
+    }
+
     @Synchronized
     fun publishChat(xml: String, sessionValid: () -> Boolean) {
         check(websocketUrls != null && sessionValid()) { "Chat session unavailable" }
@@ -178,7 +207,7 @@ internal class DittoPluginEngine(
         val sdk = (runtime as? DittoSdkRuntimeHandle)?.ditto
             ?: throw IllegalStateException("Ditto SDK runtime unavailable")
         val guard = communitySubscriptionGuard(checkNotNull(groups), valid)
-        return DittoLiveSubscriptions.forSdk(sdk, receive, guard, failed)
+        return DittoLiveSubscriptions.forSdk(sdk, receive, guard, failed, chatRetention)
     }
 
     @Synchronized
@@ -191,22 +220,19 @@ internal class DittoPluginEngine(
         failed: () -> Unit,
     ) {
         check(hostSubscriptions == null && valid()) { "Ditto host egress unavailable" }
+        val journal = checkNotNull(replayJournal) { "Ditto replay journal unavailable" }
+        val localPeer = metadata().peerKey
         val active = subscriptions({ collection, documents, sessionValid ->
             forEachIsolatedRecord<EgressRecord>(collection, documents, sessionValid, decode = { document ->
                 if (collection == "mapitem" && pointMetadata(document)) {
                     preparePoint(ownerUid, document)
-                } else if (!hiddenRecord(document)) {
-                    val decoded = if (collection == "chat") DittoChatDocument.decode(document)
-                        else DittoCotDocument.decode(document)
-                    EgressRecord.Cot(decoded, document["e"] as? String ?: decoded.author)
-                } else null
+                } else {
+                    prepareCot(collection, document, ownerUid, localPeer, journal, now())
+                }
             }) { record ->
                 when (record) {
                     is EgressRecord.Point -> sendPoint(pointHost, sessionId, record, sessionValid)
-                    is EgressRecord.Cot -> transport.sendCot(
-                        record.document.xml, record.document.author, record.callsign,
-                        record.document.uid, record.document.time, sessionValid,
-                    )
+                    is EgressRecord.Cot -> deliverCot(transport, journal, record, sessionValid)
                 }
             }
         }, valid, failed)
@@ -226,7 +252,7 @@ internal class DittoPluginEngine(
     }
 
     internal sealed class EgressRecord {
-        class Cot(val document: DittoCotDocument, val callsign: String) : EgressRecord()
+        class Cot(val document: DittoCotDocument, val callsign: String, val expired: Boolean = false) : EgressRecord()
         class Point(val uid: String, val revision: String, val operation: PointOperationV1, val payload: ByteArray?) : EgressRecord()
     }
 
@@ -332,6 +358,47 @@ internal class DittoPluginEngine(
         internal fun hiddenRecord(document: Map<String, Any?>): Boolean =
             document["_r"] == true || document["visible"] == false || document["f"] == false
 
+        internal const val MAX_FUTURE_MILLIS = 300_000L
+
+        /**
+         * Legacy Core DittoCotReceiver parity for non-point CoT: skip hidden, self-originated, expired chat and
+         * already-accepted revisions; reject future-dated documents. [IllegalArgumentException] means invalid input.
+         */
+        internal fun prepareCot(
+            collection: String,
+            document: Map<String, Any?>,
+            ownerUid: String,
+            localPeer: String,
+            journal: DittoReplayJournal,
+            nowMillis: Long,
+        ): EgressRecord.Cot? {
+            if (hiddenRecord(document)) return null
+            val decoded = if (collection == "chat") DittoChatDocument.decode(document)
+                else DittoCotDocument.decode(document)
+            if (decoded.peer == localPeer || decoded.author == ownerUid || decoded.uid == ownerUid) return null
+            require(decoded.time <= nowMillis + MAX_FUTURE_MILLIS) { "Future-dated Ditto event" }
+            val expired = decoded.stale <= nowMillis
+            if (expired && decoded.type == "b-t-f") return null
+            if (!journal.shouldOffer(decoded, expired, nowMillis)) return null
+            return EgressRecord.Cot(decoded, document["e"] as? String ?: decoded.author, expired)
+        }
+
+        /** Host IPC failures propagate and fence the session; only an accepted revision advances the watermark. */
+        internal fun deliverCot(
+            transport: PluginOnlyPliTransport,
+            journal: DittoReplayJournal,
+            record: EgressRecord.Cot,
+            sessionValid: () -> Boolean,
+        ) {
+            val accepted = transport.sendCot(
+                record.document.xml, record.document.author, record.callsign,
+                record.document.uid, record.document.time, sessionValid,
+            )
+            if (accepted && !journal.record(record.document, record.expired)) {
+                Log.w(TAG, "Ditto replay watermark not persisted; revision may be offered again")
+            }
+        }
+
         /**
          * Rejects an invalid peer record without stopping the remaining records or collections.
          * Only [decode] (peer input decoding/validation) is isolated; any failure from [deliver]
@@ -400,7 +467,14 @@ internal class DittoPluginEngine(
                     directory = context.applicationContext.noBackupFilesDir,
                 )
                 contentWriter = DittoContentWriter.forSdk(groups, ditto)
+                replayJournal = DittoReplayJournal(
+                    context.getSharedPreferences(DittoReplayJournal.PREFERENCES, Context.MODE_PRIVATE),
+                )
                 this.groups = groups
+                blePresence = sdkBlePresence(ditto)
+                chatRetention = DittoChatRetentionGate(
+                    context.getSharedPreferences(DittoChatRetentionGate.PREFERENCES, Context.MODE_PRIVATE),
+                )
             }
         }
 

@@ -1,0 +1,118 @@
+package com.weartak.plugin.ditto.lifecycle
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.weartak.plugin.ditto.document.DittoCotDocument
+import java.util.UUID
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class DittoReplayJournalTest {
+    private val now = 1_700_000_000_000L
+
+    private fun preferences(): SharedPreferences = RuntimeEnvironment.getApplication()
+        .getSharedPreferences("synthetic-replay-${UUID.randomUUID()}", Context.MODE_PRIVATE)
+
+    private fun document(uid: String = "synthetic-1", time: Long = now, xml: String = "<event uid='$uid'/>",
+                         type: String = "a-f-G", stale: Long = now + 60_000L) =
+        DittoCotDocument(uid, "synthetic-peer", "synthetic-author", time, stale, type, xml)
+
+    private fun chat(time: Long = now, id: String = "synthetic-msg", peer: String = "remote-peer",
+                     sender: String = "remote-author") = mapOf<String, Any?>(
+        "_id" to id, "d" to sender, "e" to "REMOTE", "a" to peer, "room" to "All Chat Rooms",
+        "roomId" to "All Chat Rooms", "parent" to "RootContactGroup", "msg" to "synthetic hello",
+        "b" to time, "authorType" to "a-f-G-U-C", "authorLoc" to "38.0,-77.0",
+    )
+
+    @Test
+    fun acceptedRevisionIsNotOfferedAgainAcrossRestart() {
+        val prefs = preferences()
+        val journal = DittoReplayJournal(prefs)
+        val chat = document(type = "b-t-f")
+        assertTrue(journal.shouldOffer(chat, false, now))
+        assertTrue(journal.record(chat, false))
+        assertFalse(journal.shouldOffer(chat, false, now))
+        val restarted = DittoReplayJournal(prefs)
+        assertFalse(restarted.shouldOffer(chat, false, now))
+        assertFalse(restarted.shouldOffer(chat.copy(time = now - 1), false, now))
+        assertTrue(restarted.shouldOffer(chat.copy(time = now + 1), false, now))
+    }
+
+    @Test
+    fun unrecordedRevisionIsOfferedAgain() {
+        val journal = DittoReplayJournal(preferences())
+        val event = document()
+        assertTrue(journal.shouldOffer(event, false, now))
+        assertTrue(journal.shouldOffer(event, false, now))
+    }
+
+    @Test
+    fun sameTimeNonChatIsReofferedOnlyWhenExpiryStateChanges() {
+        val journal = DittoReplayJournal(preferences())
+        val event = document()
+        assertTrue(journal.record(event, false))
+        assertFalse(journal.shouldOffer(event, false, now))
+        assertTrue(journal.shouldOffer(event, true, now))
+        assertTrue(journal.record(event, true))
+        assertFalse(journal.shouldOffer(event, true, now))
+        assertFalse(journal.shouldOffer(event.copy(xml = "<event uid='changed'/>"), true, now))
+    }
+
+    @Test
+    fun fullJournalPrunesExpiredEntriesAndRejectsWhenStillFull() {
+        val journal = DittoReplayJournal(preferences(), maxEntries = 2)
+        assertTrue(journal.record(document("a", stale = now - 1), false))
+        assertTrue(journal.record(document("b", stale = now + 60_000L), false))
+        assertTrue(journal.shouldOffer(document("c"), false, now))
+        assertTrue(journal.record(document("c"), false))
+        assertThrows(IllegalArgumentException::class.java) { journal.shouldOffer(document("d"), false, now) }
+    }
+
+    @Test
+    fun failedCommitDoesNotAdvanceWatermark() {
+        val prefs = preferences()
+        val failing = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor by prefs.edit() {
+                override fun putString(key: String?, value: String?) = this
+                override fun commit() = false
+            }
+        }
+        val journal = DittoReplayJournal(failing)
+        val event = document()
+        assertFalse(journal.record(event, false))
+        assertTrue(journal.shouldOffer(event, false, now))
+        assertNull(prefs.all[event.key])
+    }
+
+    @Test
+    fun egressSkipsSelfExpiredAndReplayedChatAndRejectsFutureChat() {
+        val journal = DittoReplayJournal(preferences())
+        fun prepare(document: Map<String, Any?>, at: Long = now + 1_000L) =
+            DittoPluginEngine.prepareCot("chat", document, "local-owner", "local-peer", journal, at)
+
+        assertNull(prepare(chat(peer = "local-peer")))
+        assertNull(prepare(chat(sender = "local-owner")))
+        assertNull(prepare(chat(), at = now + DittoChatDocumentTtl + 1))
+        assertThrows(IllegalArgumentException::class.java) {
+            prepare(chat(time = now + DittoPluginEngine.MAX_FUTURE_MILLIS + 2_000L))
+        }
+        val fresh = prepare(chat())!!
+        assertEquals("remote-author", fresh.document.author)
+        assertFalse(fresh.expired)
+        assertTrue(journal.record(fresh.document, fresh.expired))
+        assertNull(prepare(chat()))
+        assertTrue(prepare(chat(time = now + 1)) != null)
+    }
+
+    private val DittoChatDocumentTtl = com.weartak.plugin.ditto.document.DittoChatDocument.TTL_MILLIS
+}

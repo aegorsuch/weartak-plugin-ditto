@@ -3,6 +3,7 @@ package com.weartak.plugin.ditto.lifecycle
 
 import android.util.Log
 import com.weartak.plugin.ditto.document.DittoChatRetentionPolicy
+import com.weartak.plugin.ditto.document.DittoCotXml
 import java.io.Closeable
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -10,6 +11,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import live.ditto.Ditto
 import live.ditto.DittoQueryResult
+import org.json.JSONObject
 
 /**
  * Inactive until the lifecycle supplies a live authenticated session and a draining receiver.
@@ -22,12 +24,24 @@ internal class DittoLiveSubscriptions(
     private val valid: () -> Boolean,
     private val failed: () -> Unit,
     private val now: () -> Long = System::currentTimeMillis,
+    /** Local-only eviction by legacy query; never a replicated delete. */
+    private val evict: (collection: String, query: String) -> Unit = { _, _ -> },
+    private val retention: Retention? = null,
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor {
         Thread(it, "ditto-observers").apply { isDaemon = true }
     },
 ) : AutoCloseable {
     internal interface Snapshot : Closeable {
         fun documents(): List<Map<String, Any?>>
+
+        /** Unbounded per-document visit used only for local sensitive cleanup of rejected snapshots. */
+        fun scan(visit: (Map<String, Any?>) -> Unit) = documents().forEach(visit)
+    }
+
+    /** Persisted daily gate; the attempt is recorded before eviction so failures cannot loop. */
+    internal interface Retention {
+        fun due(now: Long): Boolean
+        fun record(now: Long): Boolean
     }
 
     private val lock = Any()
@@ -46,7 +60,10 @@ internal class DittoLiveSubscriptions(
             starting = true
         }
         try {
-            val initial = newSubscriptions()
+            val cutoff = now()
+            require(cutoff in 1..MAX_TIMESTAMP) { "Invalid subscription time" }
+            retainChat(cutoff)
+            val initial = newSubscriptions(cutoff)
             val installed = synchronized(lock) {
                 if (closed) false else {
                     subscriptions = initial
@@ -89,9 +106,7 @@ internal class DittoLiveSubscriptions(
         }
     }
 
-    private fun newSubscriptions(): List<Closeable> {
-        val cutoff = now()
-        require(cutoff in 1..MAX_TIMESTAMP) { "Invalid subscription time" }
+    private fun newSubscriptions(cutoff: Long): List<Closeable> {
         val created = mutableListOf<Closeable>()
         try {
             for (collection in COLLECTIONS) {
@@ -121,12 +136,52 @@ internal class DittoLiveSubscriptions(
     private fun refresh() {
         if (synchronized(lock) { closed }) return
         check(active()) { "Ditto observer session unavailable" }
-        val replacement = newSubscriptions()
+        val cutoff = now()
+        require(cutoff in 1..MAX_TIMESTAMP) { "Invalid subscription time" }
+        retainChat(cutoff)
+        check(active()) { "Ditto observer session unavailable" }
+        val replacement = newSubscriptions(cutoff)
         val previous = synchronized(lock) {
             if (closed) null else subscriptions.also { subscriptions = replacement }
         }
         if (previous == null) replacement.forEach { it.close() }
         else previous.forEach { it.close() }
+    }
+
+    /**
+     * Legacy Core parity: V4 eviction resets replication epochs, so the chat subscription is closed
+     * first and eviction runs at most once per persisted day. Inbox history is host-owned and kept.
+     */
+    private fun retainChat(cutoff: Long) {
+        val gate = retention ?: return
+        if (!gate.due(cutoff)) return
+        if (!gate.record(cutoff)) {
+            Log.w(TAG, "Chat retention gate unavailable; eviction deferred")
+            return
+        }
+        val index = COLLECTIONS.indexOf("chat")
+        val chat = synchronized(lock) {
+            if (closed) return
+            subscriptions.getOrNull(index)?.also {
+                subscriptions = subscriptions.toMutableList().also { list -> list[index] = Closeable {} }
+            }
+        }
+        chat?.close()
+        try {
+            evict("chat", DittoChatRetentionPolicy.expiredQuery(cutoff))
+        } catch (error: Exception) {
+            Log.w(TAG, "Chat retention eviction failed: ${error.javaClass.simpleName}")
+        }
+    }
+
+    /** Local-only cleanup; failures retry on the next snapshot. Never logs document content. */
+    private fun scrubSensitive(collection: String, document: Map<String, Any?>) {
+        try {
+            if (!DittoCotXml.containsSensitiveDocument(document)) return
+            evict(collection, "_id == ${idLiteral(document["_id"])}")
+        } catch (error: Exception) {
+            Log.w(TAG, "Sensitive Ditto cleanup failed; retrying on the next snapshot")
+        }
     }
 
     private fun deliver(collection: String, snapshot: Snapshot, next: () -> Unit) {
@@ -139,16 +194,25 @@ internal class DittoLiveSubscriptions(
                     try {
                         if (active()) {
                             val documents = snapshot.documents()
-                            check(documents.size <= MAX_DOCUMENTS) { "Ditto snapshot too large" }
+                            if (documents.size > MAX_DOCUMENTS) throw SnapshotTooLarge()
                             var textUnits = 0L
                             for (document in documents) {
                                 textUnits += (document["r"] as? String)?.length ?: 0
                                 textUnits += (document["msg"] as? String)?.length ?: 0
-                                check(textUnits <= MAX_TEXT_UNITS) { "Ditto snapshot too large" }
+                                if (textUnits > MAX_TEXT_UNITS) throw SnapshotTooLarge()
                             }
                             check(active()) { "Ditto observer session unavailable" }
+                            documents.forEach { scrubSensitive(collection, it) }
                             stage = "receive"
                             receive(collection, documents, ::active)
+                        }
+                    } catch (_: SnapshotTooLarge) {
+                        // Legacy Core parity: reject this snapshot only and keep observing; limits stay enforced.
+                        Log.w(TAG, "Ditto snapshot rejected: collection=$collection reason=too-large")
+                        try {
+                            snapshot.scan { scrubSensitive(collection, it) }
+                        } catch (_: Exception) {
+                            Log.w(TAG, "Could not inspect rejected Ditto snapshot for cleanup")
                         }
                     } catch (error: Exception) {
                         failure = error
@@ -234,6 +298,9 @@ internal class DittoLiveSubscriptions(
         return terminated && synchronized(lock) { closed && !starting && clean }
     }
 
+    /** Bounded per-snapshot rejection; never thrown for IPC or lifecycle failures. */
+    internal class SnapshotTooLarge : IllegalStateException("Ditto snapshot too large")
+
     companion object {
         private val COLLECTIONS = listOf("track", "mapitem", "alert", "chat")
         private const val TRACK_AGE_MILLIS = 600_000L
@@ -243,6 +310,13 @@ internal class DittoLiveSubscriptions(
         private const val MAX_DOCUMENTS = 4096
         private const val MAX_TEXT_UNITS = 2L * 1024 * 1024
         private const val TAG = "DittoSubscriptions"
+
+        internal fun idLiteral(id: Any?): String = when (id) {
+            is String -> JSONObject.quote(id)
+            is Map<*, *> -> JSONObject(id).toString()
+            is Number, is Boolean -> id.toString()
+            else -> throw IllegalArgumentException("Unsupported Ditto document ID")
+        }
 
         /** Non-secret diagnostics: stage, collection, exception class and first plugin frame only. */
         internal fun failureSummary(error: Exception, stage: String, collection: String?): String {
@@ -257,6 +331,7 @@ internal class DittoLiveSubscriptions(
             receive: (String, List<Map<String, Any?>>, () -> Boolean) -> Unit,
             valid: () -> Boolean,
             failed: () -> Unit,
+            retention: Retention?,
         ) = DittoLiveSubscriptions(
             subscribe = { ditto.sync.registerSubscription(it) },
             observe = { query, callback ->
@@ -264,16 +339,25 @@ internal class DittoLiveSubscriptions(
                     callback(object : Snapshot {
                         override fun documents(): List<Map<String, Any?>> =
                             result.items.let { items ->
-                                check(items.size <= MAX_DOCUMENTS) { "Ditto snapshot too large" }
+                                if (items.size > MAX_DOCUMENTS) throw SnapshotTooLarge()
                                 var textUnits = 0L
                                 items.map { item ->
                                     item.value.toMap().also { document ->
                                         textUnits += (document["r"] as? String)?.length ?: 0
                                         textUnits += (document["msg"] as? String)?.length ?: 0
-                                        check(textUnits <= MAX_TEXT_UNITS) { "Ditto snapshot too large" }
+                                        if (textUnits > MAX_TEXT_UNITS) throw SnapshotTooLarge()
                                     }
                                 }
                             }
+                        override fun scan(visit: (Map<String, Any?>) -> Unit) {
+                            result.items.forEach { item ->
+                                try {
+                                    visit(item.value.toMap())
+                                } catch (_: Exception) {
+                                    Log.w(TAG, "Could not inspect Ditto document for cleanup")
+                                }
+                            }
+                        }
                         override fun close() = result.close()
                     }, next)
                 }
@@ -281,6 +365,11 @@ internal class DittoLiveSubscriptions(
             receive = receive,
             valid = valid,
             failed = failed,
+            evict = { collection, query ->
+                @Suppress("DEPRECATION")
+                ditto.store.collection(collection).find(query).evict()
+            },
+            retention = retention,
         )
     }
 }
