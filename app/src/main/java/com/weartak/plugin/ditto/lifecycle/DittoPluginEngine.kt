@@ -225,7 +225,7 @@ internal class DittoPluginEngine(
         val active = subscriptions({ collection, documents, sessionValid ->
             forEachIsolatedRecord<EgressRecord>(collection, documents, sessionValid, decode = { document ->
                 if (collection == "mapitem" && pointMetadata(document)) {
-                    preparePoint(ownerUid, document)
+                    preparePoint(ownerUid, localPeer, document, now())
                 } else {
                     prepareCot(collection, document, ownerUid, localPeer, journal, now())
                 }
@@ -253,15 +253,14 @@ internal class DittoPluginEngine(
 
     internal sealed class EgressRecord {
         class Cot(val document: DittoCotDocument, val callsign: String, val expired: Boolean = false) : EgressRecord()
-        class Point(val uid: String, val revision: String, val operation: PointOperationV1, val payload: ByteArray?) : EgressRecord()
+        class Point(val key: String, val revision: String, val operation: PointOperationV1, val payload: ByteArray?) : EgressRecord()
     }
 
     /** Peer-input decoding/validation only; [IllegalArgumentException] here means an invalid record. */
-    private fun preparePoint(ownerUid: String, raw: Map<String, Any?>): EgressRecord.Point? {
+    private fun preparePoint(ownerUid: String, localPeer: String, raw: Map<String, Any?>, nowMillis: Long): EgressRecord.Point? {
         val point = DittoPointIngress.decodePoint(raw)
-        if (point.document.author == ownerUid) return null
-        val revision = point.document.fingerprint + ":" + point.deletedAt
-        if (sentPointRevisions[point.document.uid] == revision) return null
+        val (key, revision) = pointRevision(point.document, point.deletedAt, ownerUid, localPeer, nowMillis,
+            sentPointRevisions) ?: return null
         val payload = if (point.deleted) null else point.document.xml.toByteArray(Charsets.UTF_8)
         val operation = PointOperationV1(
             PointContractV1.PLUGIN_TO_HOST,
@@ -278,7 +277,7 @@ internal class DittoPluginEngine(
             payload?.size ?: 0,
         )
         require(PointContractV1.isValidOperation(operation, payload != null)) { "Invalid outbound point" }
-        return EgressRecord.Point(point.document.uid, revision, operation, payload)
+        return EgressRecord.Point(key, revision, operation, payload)
     }
 
     private fun sendPoint(
@@ -300,7 +299,7 @@ internal class DittoPluginEngine(
             result.code in setOf(PointContractV1.LOCAL_PROCESSED, PointContractV1.LOCAL_POINT_PROTECTED)) {
             "Point host application unavailable"
         }
-        sentPointRevisions[record.uid] = record.revision
+        sentPointRevisions[record.key] = record.revision
     }
 
     private fun pointMetadata(document: Map<String, Any?>): Boolean =
@@ -361,6 +360,29 @@ internal class DittoPluginEngine(
         internal const val MAX_FUTURE_MILLIS = 300_000L
 
         /**
+         * Returns the peer-scoped memo key and revision to send, or null to skip. Host REJECTED is fatal (it also
+         * signals authorization/session failure), so self-origin and future-dated points the host refuses are
+         * skipped here. Host point sources are keyed by peer digest, so the memo is keyed by peer and UID.
+         */
+        internal fun pointRevision(
+            document: DittoCotDocument,
+            deletedAt: Long?,
+            ownerUid: String,
+            localPeer: String,
+            nowMillis: Long,
+            sent: Map<String, String>,
+        ): Pair<String, String>? {
+            if (document.author == ownerUid || document.uid == ownerUid || document.peer == localPeer) return null
+            if (document.time > nowMillis + MAX_FUTURE_MILLIS) {
+                Log.w(TAG, "Skipped future-dated Ditto point")
+                return null
+            }
+            val key = "${document.peer}\u0000${document.uid}"
+            val revision = "${document.fingerprint}:$deletedAt"
+            return if (sent[key] == revision) null else key to revision
+        }
+
+        /**
          * Legacy Core DittoCotReceiver parity for non-point CoT: skip hidden, self-originated, expired chat and
          * already-accepted revisions; reject future-dated documents. [IllegalArgumentException] means invalid input.
          */
@@ -383,7 +405,7 @@ internal class DittoPluginEngine(
             return EgressRecord.Cot(decoded, document["e"] as? String ?: decoded.author, expired)
         }
 
-        /** Host IPC failures propagate and fence the session; only an accepted revision advances the watermark. */
+        /** Host IPC and watermark persistence failures propagate and fence the session; only ACCEPTED advances the watermark. */
         internal fun deliverCot(
             transport: PluginOnlyPliTransport,
             journal: DittoReplayJournal,
@@ -394,9 +416,8 @@ internal class DittoPluginEngine(
                 record.document.xml, record.document.author, record.callsign,
                 record.document.uid, record.document.time, sessionValid,
             )
-            if (accepted && !journal.record(record.document, record.expired)) {
-                Log.w(TAG, "Ditto replay watermark not persisted; revision may be offered again")
-            }
+            // A watermark persistence failure throws and fences the session (fail closed).
+            if (accepted) journal.record(record.document, record.expired)
         }
 
         /**

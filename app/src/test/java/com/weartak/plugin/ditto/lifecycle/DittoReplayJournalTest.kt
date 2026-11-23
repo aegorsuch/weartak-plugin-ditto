@@ -40,7 +40,7 @@ class DittoReplayJournalTest {
         val journal = DittoReplayJournal(prefs)
         val chat = document(type = "b-t-f")
         assertTrue(journal.shouldOffer(chat, false, now))
-        assertTrue(journal.record(chat, false))
+        journal.record(chat, false)
         assertFalse(journal.shouldOffer(chat, false, now))
         val restarted = DittoReplayJournal(prefs)
         assertFalse(restarted.shouldOffer(chat, false, now))
@@ -60,10 +60,10 @@ class DittoReplayJournalTest {
     fun sameTimeNonChatIsReofferedOnlyWhenExpiryStateChanges() {
         val journal = DittoReplayJournal(preferences())
         val event = document()
-        assertTrue(journal.record(event, false))
+        journal.record(event, false)
         assertFalse(journal.shouldOffer(event, false, now))
         assertTrue(journal.shouldOffer(event, true, now))
-        assertTrue(journal.record(event, true))
+        journal.record(event, true)
         assertFalse(journal.shouldOffer(event, true, now))
         assertFalse(journal.shouldOffer(event.copy(xml = "<event uid='changed'/>"), true, now))
     }
@@ -71,27 +71,61 @@ class DittoReplayJournalTest {
     @Test
     fun fullJournalPrunesExpiredEntriesAndRejectsWhenStillFull() {
         val journal = DittoReplayJournal(preferences(), maxEntries = 2)
-        assertTrue(journal.record(document("a", stale = now - 1), false))
-        assertTrue(journal.record(document("b", stale = now + 60_000L), false))
+        journal.record(document("a", stale = now - 1), false)
+        journal.record(document("b", stale = now + 60_000L), false)
         assertTrue(journal.shouldOffer(document("c"), false, now))
-        assertTrue(journal.record(document("c"), false))
+        journal.record(document("c"), false)
         assertThrows(IllegalArgumentException::class.java) { journal.shouldOffer(document("d"), false, now) }
     }
 
     @Test
-    fun failedCommitDoesNotAdvanceWatermark() {
+    fun failedCommitFailsClosedAndLatchesStoreForProcess() {
         val prefs = preferences()
         val failing = object : SharedPreferences by prefs {
+            // Simulates Android's in-memory update with a failed disk write: memory holds the value, commit fails.
             override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor by prefs.edit() {
-                override fun putString(key: String?, value: String?) = this
+                private val real = prefs.edit()
+                override fun putString(key: String?, value: String?) = also { real.putString(key, value).apply() }
                 override fun commit() = false
             }
         }
         val journal = DittoReplayJournal(failing)
         val event = document()
-        assertFalse(journal.record(event, false))
-        assertTrue(journal.shouldOffer(event, false, now))
-        assertNull(prefs.all[event.key])
+        assertThrows(IllegalStateException::class.java) { journal.record(event, false) }
+        assertThrows(IllegalStateException::class.java) { journal.shouldOffer(event, false, now) }
+        assertThrows(IllegalStateException::class.java) { journal.record(document("other"), false) }
+        assertThrows(IllegalStateException::class.java) { DittoReplayJournal(failing) }
+    }
+
+    @Test
+    fun commitExceptionFailsClosed() {
+        val prefs = preferences()
+        val throwing = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor by prefs.edit() {
+                override fun commit(): Boolean = throw RuntimeException("synthetic")
+            }
+        }
+        val journal = DittoReplayJournal(throwing)
+        assertThrows(IllegalStateException::class.java) { journal.record(document(), false) }
+        assertThrows(IllegalStateException::class.java) { journal.shouldOffer(document(), false, now) }
+    }
+
+    @Test
+    fun corruptOrWrongTypeEntriesBlockTheirKeyAndAreNeverPruned() {
+        val prefs = preferences()
+        val malformed = document("malformed")
+        val wrongType = document("wrong-type")
+        prefs.edit().putString(malformed.key, "not-a-watermark").putLong(wrongType.key, 7L).commit()
+        val journal = DittoReplayJournal(prefs, maxEntries = 3)
+        assertFalse(journal.shouldOffer(malformed.copy(time = now + 1), false, now))
+        assertFalse(journal.shouldOffer(wrongType.copy(time = now + 1), false, now))
+        assertThrows(IllegalStateException::class.java) { journal.record(malformed, false) }
+        journal.record(document("a", stale = now - 1), false)
+        assertTrue(journal.shouldOffer(document("b"), false, now))
+        journal.record(document("b"), false)
+        assertThrows(IllegalArgumentException::class.java) { journal.shouldOffer(document("c"), false, now) }
+        assertEquals("not-a-watermark", prefs.getString(malformed.key, null))
+        assertEquals(7L, prefs.all[wrongType.key])
     }
 
     @Test
@@ -109,7 +143,7 @@ class DittoReplayJournalTest {
         val fresh = prepare(chat())!!
         assertEquals("remote-author", fresh.document.author)
         assertFalse(fresh.expired)
-        assertTrue(journal.record(fresh.document, fresh.expired))
+        journal.record(fresh.document, fresh.expired)
         assertNull(prepare(chat()))
         assertTrue(prepare(chat(time = now + 1)) != null)
     }

@@ -578,4 +578,28 @@ class DittoPluginEngineTest {
         org.junit.Assert.assertTrue(DittoPluginEngine.hiddenRecord(mapOf("f" to false)))
         org.junit.Assert.assertFalse(DittoPluginEngine.hiddenRecord(mapOf("_r" to false, "visible" to true)))
     }
+
+    @Test
+    fun `point egress skips host-refused self and future points and memoizes per peer`() {
+        val now = 1_700_000_000_000L
+        fun point(peer: String = "peer-a", author: String = "remote", uid: String = "point-1", time: Long = now) =
+            com.weartak.plugin.ditto.document.DittoCotDocument(uid, peer, author, time, time + 60_000L, "b-m-p-s-m",
+                "<event uid='$uid'/>")
+        fun revision(document: com.weartak.plugin.ditto.document.DittoCotDocument, sent: Map<String, String> = emptyMap()) =
+            DittoPluginEngine.pointRevision(document, null, "owner", "local-peer", now, sent)
+
+        assertNull(revision(point(author = "owner")))
+        assertNull(revision(point(uid = "owner")))
+        assertNull(revision(point(peer = "local-peer")))
+        assertNull(revision(point(time = now + DittoPluginEngine.MAX_FUTURE_MILLIS + 1)))
+        assertNotNull(revision(point(time = now + DittoPluginEngine.MAX_FUTURE_MILLIS)))
+        val first = revision(point())!!
+        val sent = mapOf(first)
+        assertNull(revision(point(), sent))
+        val otherPeer = revision(point(peer = "peer-b"), sent)!!
+        assertNotEquals(first.first, otherPeer.first)
+        assertEquals(first.second, otherPeer.second)
+        assertNotNull(revision(point(), mapOf(first.first to "stale-revision")))
+        assertNotNull(DittoPluginEngine.pointRevision(point(), 5L, "owner", "local-peer", now, sent))
+    }
 }
