@@ -7,9 +7,11 @@ import android.os.IBinder
 import android.os.RemoteException
 import android.util.Log
 import com.weartak.plugin.ditto.group.PrivateGroups
+import com.weartak.plugin.ditto.lifecycle.DittoBleSession
 import com.weartak.plugin.ditto.lifecycle.DittoCommunityProvisioning
 import com.weartak.plugin.ditto.lifecycle.DittoNetworkMonitor
 import com.weartak.plugin.ditto.lifecycle.DittoPluginEngine
+import com.weartak.plugin.ditto.lifecycle.DittoPointRetrySession
 import com.weartak.plugin.ditto.lifecycle.DittoSharedKeyProvisioning
 import com.weartak.plugin.sdk.point.v1.IPointHostV1
 import com.weartak.plugin.sdk.point.v1.PointContractV1
@@ -633,7 +635,10 @@ internal class PluginOnlyStartup(
                     val aware = context.packageManager.hasSystemFeature(
                         android.content.pm.PackageManager.FEATURE_WIFI_AWARE,
                     )
-                    val network = DittoNetworkMonitor(context) { wifi, internet ->
+                    val ble = DittoBleSession.forEngine(context, active) { enabled ->
+                        calls.invoke { admit { active.setBluetoothLe(enabled) } }
+                    }
+                    val network = DittoNetworkMonitor(context, ble = ble) { wifi, internet ->
                         try {
                             calls.invoke { admit { active.updateNetwork(aware, wifi, internet) } }
                         } catch (error: Exception) {
@@ -645,6 +650,18 @@ internal class PluginOnlyStartup(
                     network.start()
                     calls.invoke { admit { active.runtime.startSync() } }
                     network.requireHealthy()
+                    val pointRetry = active.pointChanges()?.let { changes ->
+                        DittoPointRetrySession(
+                            changes,
+                            hasRetryable = {
+                                var pending = false
+                                calls.invoke { admit { pending = active.hasRetryablePoints() } }
+                                pending
+                            },
+                            retry = { calls.invoke { admit { active.retryPendingPoints() } } },
+                            failed = failed,
+                        )
+                    }
                     object : PluginOnlyEngine {
                         private var proven = false
 
@@ -674,6 +691,7 @@ internal class PluginOnlyStartup(
 
                         override fun close() {
                             try {
+                                pointRetry?.close()
                                 network.close()
                                 check(active.closeHostEgress()) {
                                     "Ditto host egress did not drain"
@@ -686,7 +704,8 @@ internal class PluginOnlyStartup(
                             } finally {
                                 calls.shutdown()
                             }
-                            proven = network.awaitClosed() && calls.awaitClosed()
+                            proven = pointRetry?.awaitClosed() != false &&
+                                network.awaitClosed() && calls.awaitClosed()
                         }
 
                         override fun shutdownProven() = proven

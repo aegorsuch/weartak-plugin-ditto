@@ -132,9 +132,9 @@ class PluginOnlyPliTransportTest {
         try {
             transport.register()
             host.receiveResult = { TransportResultParcel(TransportResultCode.UNSUPPORTED) }
-            transport.sendCot("<event uid='chat-1'/>", "peer", "Peer", "chat-1", 1L) { true }
+            assertFalse(transport.sendCot("<event uid='chat-1'/>", "peer", "Peer", "chat-1", 1L) { true })
             host.receiveResult = { TransportResultParcel(TransportResultCode.ACCEPTED, it, null) }
-            transport.sendCot("<event uid='chat-2'/>", "peer", "Peer", "chat-2", 2L) { true }
+            assertTrue(transport.sendCot("<event uid='chat-2'/>", "peer", "Peer", "chat-2", 2L) { true })
 
             assertEquals(2, host.received.size)
             assertEquals(0, failures.get())

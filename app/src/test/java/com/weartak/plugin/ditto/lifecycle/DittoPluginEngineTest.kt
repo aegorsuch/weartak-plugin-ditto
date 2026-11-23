@@ -183,6 +183,7 @@ class DittoPluginEngineTest {
             }
         }
         assertThrows(IllegalStateException::class.java) { engine.publish(xml) }
+        assertThrows(IllegalStateException::class.java) { engine.setBluetoothLe(true) }
         assertEquals(0, metadataReads)
         engine.initializeTransport("watch")
         assertEquals("Twatch", deviceName)
@@ -197,6 +198,15 @@ class DittoPluginEngineTest {
         assertEquals(2, writes)
         engine.updateNetwork(true, true, true)
         assertEquals(setOf("wss://example.invalid/sync"), config.connect.websocketUrls)
+        val beforeBle = writes
+        engine.setBluetoothLe(true)
+        engine.setBluetoothLe(true)
+        assertEquals(beforeBle + 1, writes)
+        engine.updateNetwork(true, false, true)
+        assertTrue("network updates preserve discovery-owned BLE", config.peerToPeer.bluetoothLe.enabled)
+        engine.setBluetoothLe(false)
+        assertFalse(config.peerToPeer.bluetoothLe.enabled)
+        assertTrue(config.peerToPeer.wifiAware.enabled)
         engine.publish(xml)
         engine.publish(xml)
         assertEquals(2, trackWrites)
@@ -567,5 +577,29 @@ class DittoPluginEngineTest {
         org.junit.Assert.assertTrue(DittoPluginEngine.hiddenRecord(mapOf("visible" to false)))
         org.junit.Assert.assertTrue(DittoPluginEngine.hiddenRecord(mapOf("f" to false)))
         org.junit.Assert.assertFalse(DittoPluginEngine.hiddenRecord(mapOf("_r" to false, "visible" to true)))
+    }
+
+    @Test
+    fun `point egress skips host-refused self and future points and memoizes per peer`() {
+        val now = 1_700_000_000_000L
+        fun point(peer: String = "peer-a", author: String = "remote", uid: String = "point-1", time: Long = now) =
+            com.weartak.plugin.ditto.document.DittoCotDocument(uid, peer, author, time, time + 60_000L, "b-m-p-s-m",
+                "<event uid='$uid'/>")
+        fun revision(document: com.weartak.plugin.ditto.document.DittoCotDocument, sent: Map<String, String> = emptyMap()) =
+            DittoPluginEngine.pointRevision(document, null, "owner", "local-peer", now, sent)
+
+        assertNull(revision(point(author = "owner")))
+        assertNull(revision(point(uid = "owner")))
+        assertNull(revision(point(peer = "local-peer")))
+        assertNull(revision(point(time = now + DittoPluginEngine.MAX_FUTURE_MILLIS + 1)))
+        assertNotNull(revision(point(time = now + DittoPluginEngine.MAX_FUTURE_MILLIS)))
+        val first = revision(point())!!
+        val sent = mapOf(first)
+        assertNull(revision(point(), sent))
+        val otherPeer = revision(point(peer = "peer-b"), sent)!!
+        assertNotEquals(first.first, otherPeer.first)
+        assertEquals(first.second, otherPeer.second)
+        assertNotNull(revision(point(), mapOf(first.first to "stale-revision")))
+        assertNotNull(DittoPluginEngine.pointRevision(point(), 5L, "owner", "local-peer", now, sent))
     }
 }

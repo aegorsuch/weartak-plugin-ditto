@@ -10,6 +10,7 @@ import com.weartak.plugin.ditto.lifecycle.DittoPluginEngine
 import com.weartak.plugin.ditto.lifecycle.DittoSharedKeyProvisioning
 import com.weartak.plugin.ditto.lifecycle.configureDittoInstance
 import com.weartak.plugin.ditto.lifecycle.DittoNetworkMonitor
+import com.weartak.plugin.ditto.lifecycle.DittoBleSession
 import com.weartak.plugin.ditto.group.PrivateGroups
 import com.weartak.plugin.ditto.document.DittoPointWriter
 import com.weartak.plugin.ditto.lifecycle.DittoSdkRuntimeHandle
@@ -59,7 +60,18 @@ internal class SdkGuardedRuntimeFactory private constructor(
                         it.initializeTransport(uid)
                         val aware = context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)
                         lateinit var network: DittoNetworkMonitor
-                        network = DittoNetworkMonitor(context.applicationContext) { wifi, internet ->
+                        val configured = it
+                        val ble = DittoBleSession.forEngine(context, configured) { enabled ->
+                            calls.invoke {
+                                if (!network.isClosed()) {
+                                    nativeAdmission {
+                                        check(valid()) { "Cutover session unavailable" }
+                                        if (!network.isClosed()) configured.setBluetoothLe(enabled)
+                                    }
+                                }
+                            }
+                        }
+                        network = DittoNetworkMonitor(context.applicationContext, ble = ble) { wifi, internet ->
                             calls.invoke {
                                 if (!network.isClosed()) {
                                     nativeAdmission {
@@ -100,7 +112,17 @@ internal class SdkGuardedRuntimeFactory private constructor(
                             check(inputs.validForNative()) { "Community lease no longer valid" }
                             it.initializeTransport(inputs.uid)
                             val aware = context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)
-                            monitor = DittoNetworkMonitor(context.applicationContext) { wifi, internet ->
+                            val configured = it
+                            val ble = DittoBleSession.forEngine(context, configured) { enabled ->
+                                calls.invoke {
+                                    if (!monitor.isClosed()) {
+                                        inputs.withNativeAdmission {
+                                            if (!monitor.isClosed()) configured.setBluetoothLe(enabled)
+                                        }
+                                    }
+                                }
+                            }
+                            monitor = DittoNetworkMonitor(context.applicationContext, ble = ble) { wifi, internet ->
                                 calls.invoke {
                                     if (!monitor.isClosed()) {
                                         inputs.withNativeAdmission {

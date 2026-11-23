@@ -151,6 +151,23 @@ class DittoPublicationRetryTest {
     }
 
     @Test
+    fun `retry session fails closed on invocation failure and proves close`() {
+        val failed = java.util.concurrent.CountDownLatch(1)
+        var probes = 0
+        val session = DittoPointRetrySession(
+            MutableStateFlow(0L),
+            hasRetryable = { probes++; throw IllegalStateException("synthetic admission failure") },
+            retry = { throw AssertionError("Retry must not run") },
+            failed = { failed.countDown() },
+        )
+        assertTrue(failed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse(session.awaitClosed(10))
+        session.close()
+        assertTrue(session.awaitClosed())
+        assertEquals(1, probes)
+    }
+
+    @Test
     fun `close cancels pending timer without acknowledging publication`() = runTest {
         val prefs = preferences()
         val ledger = pending(prefs)

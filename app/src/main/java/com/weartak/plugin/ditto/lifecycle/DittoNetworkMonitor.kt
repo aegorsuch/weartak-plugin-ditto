@@ -22,6 +22,7 @@ internal class DittoNetworkMonitor(
     private val closeTimeoutMillis: Long = 5_000,
     private val unregisterCallback: (ConnectivityManager, ConnectivityManager.NetworkCallback) -> Unit =
         { manager, callback -> manager.unregisterNetworkCallback(callback) },
+    private val ble: DittoBleSession? = null,
     private val changed: (Boolean, Boolean) -> Unit,
 ) : ConnectivityManager.NetworkCallback(), AutoCloseable {
     private val connectivity = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
@@ -49,6 +50,7 @@ internal class DittoNetworkMonitor(
             connectivity.getNetworkCapabilities(network)?.let { networks[network] = it }
         }
         publish()
+        ble?.start()
     }
 
     override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -110,6 +112,12 @@ internal class DittoNetworkMonitor(
 
     override fun close() {
         closed.set(true)
+        val bleFailure = try {
+            ble?.close()
+            null
+        } catch (error: Exception) {
+            error
+        }
         val locked = try {
             lock.tryLock(closeTimeoutMillis, TimeUnit.MILLISECONDS)
         } catch (error: InterruptedException) {
@@ -142,9 +150,11 @@ internal class DittoNetworkMonitor(
         } finally {
             lock.unlock()
         }
+        bleFailure?.let { throw it }
     }
 
     fun awaitClosed(): Boolean {
+        if (ble?.awaitClosed() == false) return false
         val terminated = try {
             unregisterExecutor.awaitTermination(closeTimeoutMillis, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {

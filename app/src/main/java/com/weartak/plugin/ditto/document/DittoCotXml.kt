@@ -142,6 +142,19 @@ internal object DittoCotXml {
 
     fun containsSensitiveEnrollmentText(text: String): Boolean = sensitiveEnrollment.containsMatchIn(text)
 
+    /** Legacy Core parity: chat `msg` text or detail `r` XML, including entity-encoded text. */
+    fun containsSensitiveDocument(document: Map<String, Any?>): Boolean {
+        if ((document["msg"] as? String)?.let(::containsSensitiveEnrollmentText) == true) return true
+        val detail = document["r"] as? String ?: return false
+        if (containsSensitiveEnrollmentText(detail)) return true
+        if (!detail.contains("&#")) return false
+        return try {
+            containsSensitiveEnrollment(detail, parse(detail))
+        } catch (_: IllegalArgumentException) {
+            false
+        }
+    }
+
     fun escape(value: String): String = buildString(value.length + 16) {
         value.forEach {
             append(when (it) {

@@ -190,6 +190,7 @@ internal class PluginOnlyPliTransport(
         }
     }
 
+    /** Returns true only when the host accepted the document for this session; false when it declined it. */
     fun sendCot(
         xml: String,
         senderUid: String,
@@ -197,7 +198,7 @@ internal class PluginOnlyPliTransport(
         externalId: String,
         sentAtEpochMillis: Long,
         valid: () -> Boolean,
-    ) {
+    ): Boolean {
         require(senderUid.isNotBlank() && senderCallsign.isNotBlank() && externalId.isNotBlank())
         val active = synchronized(lock) {
             check(!closed && connectionValid() && valid()) { "Inactive transport session" }
@@ -228,13 +229,14 @@ internal class PluginOnlyPliTransport(
             // Not a delivery or session-health claim; later calls still re-check the session, other codes fence it.
             if (result.code == TransportResultCode.UNSUPPORTED) {
                 Log.w(TAG, "Host declined Ditto CoT: code=${result.code}")
-                return
+                return false
             }
             if (result.code != TransportResultCode.ACCEPTED || result.sessionId != active.sessionId) {
                 Log.w(TAG, "CoT dispatch rejected: code=${result.code} " +
                     "session=${if (result.sessionId == active.sessionId) "match" else "mismatch"}")
                 throw IllegalStateException("CoT dispatch unavailable")
             }
+            return true
         } finally {
             calls.shutdown()
         }
