@@ -6,6 +6,7 @@ import android.content.pm.PermissionInfo
 import android.os.Binder
 import android.os.Bundle
 import android.util.Log
+import com.weartak.plugin.ditto.group.CotForwardingSetting
 import com.weartak.plugin.ditto.group.GroupSettings
 import com.weartak.plugin.ditto.group.PrivateGroups
 import com.weartak.plugin.ditto.lifecycle.DittoCloseResult
@@ -49,6 +50,7 @@ internal class DittoPluginBinder(
     private val identitySummary: IdentitySummary = IdentitySummary(),
     private val preactivation: PluginPreactivation? = null,
     groupFactory: () -> PrivateGroups = { PrivateGroups.forApp(context) },
+    cotForwarding: () -> CotForwardingSetting = { CotForwardingSetting.forApp(context) },
     private val pdlModeReader: () -> IdentitySummary.Source? = { readPdlMode(context) },
     private val modeExecutor: ExecutorService = Executors.newSingleThreadExecutor(),
     private val meshPermissions: () -> Int? = { MeshPermissionStatus.forApp(context).observe() },
@@ -58,7 +60,7 @@ internal class DittoPluginBinder(
     @Volatile private var host: Host? = null
     private var hostCallback: IWearTakHostCallback? = null
     private val routeStatus = DittoRouteStatus(routeExecutor)
-    private val groupSettings by lazy { GroupSettings(groupFactory()) }
+    private val groupSettings by lazy { GroupSettings(groupFactory(), cotForwarding()) }
     private val modeListener: () -> Unit = { runOnModeExecutor(::notifyStatusChanged) }
     // Grant listeners may fire inside a host status read (binder lock held); defer off that thread.
     private val grantListener: () -> Unit = { runOnModeExecutor { pluginOnly.refreshPermissions() } }
