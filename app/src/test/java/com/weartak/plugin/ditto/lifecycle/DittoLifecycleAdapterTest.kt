@@ -148,6 +148,19 @@ class DittoLifecycleAdapterTest {
     }
 
     @Test
+    fun `SDK runtime bridge refreshes permissions without restarting sync`() {
+        val fakeType = Class.forName("live.ditto.Ditto")
+        val fake = fakeType.getConstructor().newInstance()
+        val bridge = Class.forName("com.weartak.plugin.ditto.lifecycle.DittoSdkRuntimeHandle")
+            .getDeclaredConstructor(fakeType).newInstance(fake) as DittoRuntimeHandle
+
+        bridge.refreshPermissions()
+        assertEquals(1, fakeType.getField("refreshPermissionCalls").getInt(fake))
+        assertEquals(0, fakeType.getField("startCalls").getInt(fake))
+        assertEquals(0, fakeType.getField("stopCalls").getInt(fake))
+    }
+
+    @Test
     fun `stopSync leaves local store open until close`() {
         val fakeType = Class.forName("live.ditto.Ditto")
         val fake = fakeType.getConstructor().newInstance()

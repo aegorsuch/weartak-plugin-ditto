@@ -5,6 +5,8 @@ import live.ditto.Ditto
 
 internal interface DittoRuntimeHandle : SyncStartCall, SyncStopCall {
     fun isSyncActive(): Boolean = false
+    /** Re-reads Android grants so permission-gated transports start without restarting sync. */
+    fun refreshPermissions() = Unit
     fun close()
 }
 
@@ -14,6 +16,10 @@ internal class DittoSdkRuntimeHandle(internal val ditto: Ditto) : DittoRuntimeHa
     }
 
     override fun isSyncActive(): Boolean = ditto.isSyncActive
+
+    override fun refreshPermissions() {
+        ditto.refreshPermissions()
+    }
 
     override fun stopSync() {
         ditto.stopSync()

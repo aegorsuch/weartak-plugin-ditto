@@ -34,6 +34,7 @@ internal interface PluginOnlyEngine : AutoCloseable {
         failed: () -> Unit,
     ) = Unit
     fun shutdownProven(): Boolean = false
+    fun refreshPermissions() = Unit
 }
 
 internal class PluginOnlyIdentitySelection(
@@ -433,6 +434,37 @@ internal class PluginOnlyStartup(
         enabled() && !closed && accepting && connection === selected && selected.controlBinder.isBinderAlive &&
             selected.transportBinder.isBinderAlive && selected.pointHostBinder.isBinderAlive
 
+    /**
+     * Mesh grants changed: let the running engine re-read them. Serialized behind any in-flight
+     * startup or cleanup on [executor]; runs only for a current STARTED engine, and a failed
+     * refresh invalidates that generation (fail closed) rather than reporting it running.
+     */
+    fun refreshPermissions() {
+        val eligible = synchronized(lock) { !closed && connection != null && (startupRunning || engine != null) }
+        if (!eligible) return
+        try {
+            executor.execute {
+                val target = synchronized(lock) {
+                    val selected = connection
+                    val active = engine
+                    val generation = activeGeneration
+                    if (selected == null || active == null || generation == null ||
+                        state != State.STARTED || !current(selected)
+                    ) null else Triple(selected, active, generation)
+                } ?: return@execute
+                try {
+                    target.second.refreshPermissions()
+                } catch (error: Exception) {
+                    if (error is InterruptedException) Thread.currentThread().interrupt()
+                    Log.w(TAG, "Plugin-only permission refresh failed")
+                    invalidate(target.first.death, target.third)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            Log.w(TAG, "Plugin-only permission refresh could not be scheduled")
+        }
+    }
+
     fun invalidate() = invalidate(null)
 
     private fun invalidate(recipient: IBinder.DeathRecipient?, expectedGeneration: Generation? = null) {
@@ -658,6 +690,10 @@ internal class PluginOnlyStartup(
                         }
 
                         override fun shutdownProven() = proven
+
+                        override fun refreshPermissions() {
+                            calls.invoke { admit { active.runtime.refreshPermissions() } }
+                        }
                     }
                 } catch (error: Exception) {
                     try {

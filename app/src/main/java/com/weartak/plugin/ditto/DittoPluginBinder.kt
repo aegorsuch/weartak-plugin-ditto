@@ -49,15 +49,30 @@ internal class DittoPluginBinder(
     private val identitySummary: IdentitySummary = IdentitySummary(),
     private val preactivation: PluginPreactivation? = null,
     groupFactory: () -> PrivateGroups = { PrivateGroups.forApp(context) },
+    private val pdlModeReader: () -> IdentitySummary.Source? = { readPdlMode(context) },
+    private val modeExecutor: ExecutorService = Executors.newSingleThreadExecutor(),
+    private val meshPermissions: () -> Int? = { MeshPermissionStatus.forApp(context).observe() },
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
     private var closed = false
-    private var host: Host? = null
+    @Volatile private var host: Host? = null
+    private var hostCallback: IWearTakHostCallback? = null
     private val routeStatus = DittoRouteStatus(routeExecutor)
     private val groupSettings by lazy { GroupSettings(groupFactory()) }
+    private val modeListener: () -> Unit = { runOnModeExecutor(::notifyStatusChanged) }
+    // Grant listeners may fire inside a host status read (binder lock held); defer off that thread.
+    private val grantListener: () -> Unit = { runOnModeExecutor { pluginOnly.refreshPermissions() } }
+    /** Host asked for the mesh runtime (startPlugin) and has not stopped/shut it down since. */
+    private var runtimeRequested = false
 
     init {
-        pluginOnly.setStateListener(routeStatus::update)
+        pluginOnly.setStateListener {
+            routeStatus.update(it)
+            if (host != null) modeListener()
+        }
+        PdlModeStatus.addListener(modeListener)
+        MeshPermissionStatus.addListener(modeListener)
+        MeshPermissionStatus.addGrantListener(grantListener)
     }
 
     private data class Host(val uid: Int, val packageName: String)
@@ -76,7 +91,9 @@ internal class DittoPluginBinder(
         PluginCapabilitiesParcel(externalSettingsActivity = true)
     }
     override fun getApiVersion() = bootstrapRead { WearTakPluginContract.CONTRACT_API_VERSION }
-    override fun getStatus() = bootstrapRead {
+    override fun getStatus() = bootstrapRead { statusLocked() }
+
+    private fun statusLocked(): PluginStatusParcel {
         val extras = if (host != null) pliProfile?.acknowledgment() else null
         val message = when (preactivation?.state() ?: PluginPreactivation.State.UNAVAILABLE) {
             PluginPreactivation.State.PENDING -> "Ditto preactivation pending"
@@ -90,7 +107,33 @@ internal class DittoPluginBinder(
         }
         val statusExtras = extras?.let { Bundle(it) } ?: Bundle()
         identitySummary.snapshot()?.let { statusExtras.putBundle(IDENTITY_SUMMARY_V1, it) }
-        PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
+        if (host != null) {
+            PdlModeStatus.current()?.let { statusExtras.putInt(PdlModeStatus.KEY, it) }
+            statusExtras.putInt(RUNTIME_STATE_V1, runtimeStateLocked())
+            // Absent extra = unknown; host must not prompt or infer grants from it.
+            try {
+                meshPermissions()?.let { statusExtras.putInt(MeshPermissionStatus.KEY, it) }
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Mesh permission status unavailable: ${error.javaClass.simpleName}")
+            }
+        }
+        return PluginStatusParcel(lifecycle.snapshot(), message, extras = statusExtras)
+    }
+
+    /**
+     * Requested-vs-stopped comes from host lifecycle calls, not from sync success, so missing
+     * Android grants or a failed start still read as requested (FAILED/UNCERTAIN, not STOPPED).
+     */
+    private fun runtimeStateLocked(): Int {
+        val state = pluginOnly.state()
+        if (state == PluginOnlyStartup.State.UNCERTAIN) return RUNTIME_UNCERTAIN
+        if (!runtimeRequested) return RUNTIME_STOPPED
+        return when (state) {
+            PluginOnlyStartup.State.STARTING -> RUNTIME_STARTING
+            PluginOnlyStartup.State.STARTED -> RUNTIME_RUNNING
+            PluginOnlyStartup.State.UNAVAILABLE -> RUNTIME_FAILED
+            PluginOnlyStartup.State.UNCERTAIN -> RUNTIME_UNCERTAIN
+        }
     }
 
     override fun initializePlugin(init: PluginInitParcel?, control: IWearTakPluginControl?) {
@@ -136,16 +179,21 @@ internal class DittoPluginBinder(
             routeStatus.initialize(init, pluginOnly.state())
             if (acceptsProfile) pliProfile?.initialize(init.hostExtras) else pliProfile?.clear()
             pluginOnly.initialize(uid, init.hostPackageName, init.hostExtras, control)
+            refreshPdlMode()
         }
     }
 
     override fun startPlugin() = withHost {
+        runtimeRequested = true
+        modeListener()
         pluginOnly.start()
         if (pluginOnly.state() == PluginOnlyStartup.State.UNAVAILABLE) Log.w(TAG, UNAVAILABLE)
         Unit
     }
 
     override fun stopPlugin() = withHost {
+        runtimeRequested = false
+        modeListener()
         pliProfile?.clear()
         pluginOnly.stop()
         releaseRuntime()
@@ -153,6 +201,8 @@ internal class DittoPluginBinder(
     }
 
     override fun shutdownPlugin() = withHost {
+        runtimeRequested = false
+        modeListener()
         pliProfile?.clear()
         pluginOnly.invalidate()
         releaseRuntime()
@@ -171,10 +221,15 @@ internal class DittoPluginBinder(
         } else {
             requireHost()
         }
-        if (callback != null) dispatch(PluginLifecycleEvent.HOST_CALLBACK_REGISTERED)
+        if (callback != null) {
+            hostCallback = callback
+            dispatch(PluginLifecycleEvent.HOST_CALLBACK_REGISTERED)
+        }
     }
 
-    override fun unregisterHostCallback(callback: IWearTakHostCallback?) = withHost { Unit }
+    override fun unregisterHostCallback(callback: IWearTakHostCallback?) = withHost {
+        if (callback != null && hostCallback?.asBinder() == callback.asBinder()) hostCallback = null
+    }
     override fun getSettingsSchema() = bootstrapRead {
         if (host == null) SettingsSchemaParcel() else readGroupSettings { it.schema() }
     }
@@ -205,6 +260,11 @@ internal class DittoPluginBinder(
     internal fun close() = synchronized(lock) {
         closed = true
         host = null
+        hostCallback = null
+        PdlModeStatus.removeListener(modeListener)
+        MeshPermissionStatus.removeListener(modeListener)
+        MeshPermissionStatus.removeGrantListener(grantListener)
+        modeExecutor.shutdown()
         identitySummary.close()
         pliProfile?.clear()
         pluginOnly.close()
@@ -287,6 +347,33 @@ internal class DittoPluginBinder(
         throw IllegalStateException("Private group storage unavailable")
     }
 
+    private fun refreshPdlMode() {
+        val token = PdlModeStatus.readToken()
+        runOnModeExecutor { PdlModeStatus.updateIfCurrent(token, pdlModeReader()) }
+    }
+
+    private fun runOnModeExecutor(task: () -> Unit) {
+        try {
+            modeExecutor.execute(task)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            Log.w(TAG, "PDL mode work unavailable")
+        }
+    }
+
+    private fun notifyStatusChanged() {
+        val (callback, status) = synchronized(lock) {
+            if (closed || host == null) return
+            (hostCallback ?: return) to statusLocked()
+        }
+        try {
+            callback.onPluginStatusChanged(status)
+        } catch (_: android.os.RemoteException) {
+            Log.w(TAG, "Host status callback unavailable")
+        } catch (_: RuntimeException) {
+            Log.w(TAG, "Host status callback failed")
+        }
+    }
+
     private fun dispatch(event: PluginLifecycleEvent) {
         val transition = lifecycle.dispatch(event)
         if (transition is PluginLifecycleTransition.Rejected) {
@@ -296,7 +383,20 @@ internal class DittoPluginBinder(
 
     companion object {
         internal const val IDENTITY_SUMMARY_V1 = "com.weartak.plugin.ditto.identitySummary.v1"
+        internal const val RUNTIME_STATE_V1 = "com.weartak.plugin.ditto.runtimeState.v1"
+        internal const val RUNTIME_STOPPED = 1
+        internal const val RUNTIME_STARTING = 2
+        internal const val RUNTIME_RUNNING = 3
+        internal const val RUNTIME_FAILED = 4
+        internal const val RUNTIME_UNCERTAIN = 5
         private const val TAG = "DittoPlugin"
         internal const val UNAVAILABLE = "Ditto runtime inactive; check identity settings and host lifecycle"
+
+        private fun readPdlMode(context: Context): IdentitySummary.Source? = try {
+            PdlOwnedSettings.forApp(context).snapshot().identitySummarySource()
+        } catch (error: Exception) {
+            Log.w(TAG, "PDL mode unavailable: ${error.javaClass.simpleName}")
+            null
+        }
     }
 }

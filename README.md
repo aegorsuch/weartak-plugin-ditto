@@ -25,7 +25,33 @@ plugin-only v1 plus Transport v1 and Point v1 controls in authenticated host ext
 older hosts fail closed. The separate package owns encrypted PDL selection and
 storage; users can select the embedded COMMUNITY PDL or enter a custom PDL in external
 settings. Identity changes apply on the next host start, while the host controls
-whether the runtime runs. The plugin does not import host identity, transfer Ditto
+whether the runtime runs. Authenticated plugin status exposes only the non-secret
+selection mode as Int extra `com.weartak.plugin.ditto.pdlMode.v1` (1 = Community,
+2 = Private/custom, 3 = Not configured; absent = unknown) and notifies the registered
+host callback when it changes; PDL contents are never exposed. It also exposes Int extra
+`com.weartak.plugin.ditto.meshPermissions.v1`, recomputed from Android grants on each
+read (1 = granted, 2 = missing and one automatic prompt available, 3 = missing and the
+automatic prompt was already used; absent = grants unreadable, so the host must not prompt).
+It reports permissions only, not whether the host's Ditto mesh setting is on. With Ditto
+mesh enabled and its own screen resumed, the host may start action
+`com.weartak.plugin.ditto.action.REQUEST_MESH_PERMISSIONS_V1` (signature-protected,
+UI-less) only when the value is 2. The plugin persists the one-shot before prompting, so
+duplicate or later launches finish silently; if the marker cannot be saved or Android's
+dialog cannot be requested, nothing is consumed. It rearms after all permissions are
+granted. The activity returns `RESULT_OK` only when all are granted (otherwise
+`RESULT_CANCELED`) with the same extra when known, and the status callback fires on
+change. Android's dialog remains the only consent. Int extra `com.weartak.plugin.ditto.runtimeState.v1`
+(authenticated, post-init) reports the mesh runtime: 1 = stopped (not started, or host
+called `stopPlugin`/`shutdownPlugin`), 2 = starting, 3 = running (routes registered;
+peer delivery not proven), 4 = start requested but runtime unavailable/failed, 5 =
+uncertain cleanup or runtime state. Requested (2-5) follows host `startPlugin`, not sync
+success, so missing Android grants never read as stopped. Ditto 4.14.7 `startSync` does not
+reject missing grants; permission-gated transports stay idle until grants change. When the
+plugin observes a grant change (prompt result, its screen resuming, or any authenticated host status read, so grants made
+in Android Settings are picked up when the host next reads status) it calls
+`Ditto.refreshPermissions()` on a current running engine only, serialized behind startup or
+cleanup and never restarting sync; a failed refresh fails closed (uncertain cleanup). Changes
+notify the host callback asynchronously. The plugin does not import host identity, transfer Ditto
 history, or perform a live core/plugin cutover. The host release must remove its
 bundled Ditto engine before this plugin runtime is enabled. Earlier ownership,
 migration, hydration, and retirement implementations remain inactive.
@@ -190,8 +216,8 @@ registers generic CoT plus point egress. Local restart requires transport worker
 and proven SDK shutdown; host-retirement or migration receipts are not used. If any
 native call or worker shutdown remains uncertain, startup stays fenced.
 The SDK-declared mesh and network permissions remain in the merged app manifest.
-The group screen has explicit permission opt-in and requests only permissions reported
-missing by Ditto 4.14.7. Device installation, SDK class loading, permission UX, and
+There is no permission toggle; requests cover only permissions reported missing by
+Ditto 4.14.7. Device installation, SDK class loading, permission UX, and
 radio behavior remain unverified. Core retains its Ditto runtime until its separate
 update removes it.
 
@@ -233,7 +259,11 @@ Keystore AES key. A missing key, invalid file, or failed write fails closed rath
 than selecting Community. Group IDs are opaque and independent of display names.
 Authenticated host settings expose group names and IDs, not keys.
 
-The signature-permission-protected launcher activity provides watch-local creation,
+The signature-permission-protected launcher activity is the Core-style Ditto identity
+page (Community/Custom PDL, PDL help, diagnostics). It uses the shared automatic
+prompt once, then shows an "Allow Ditto mesh" action while permissions are missing
+(opening app settings if Android stops showing its dialog), and links to the private groups page, which provides
+watch-local creation,
 selection, invitation import and deliberate export. Core currently falls back to
 `getLaunchIntentForPackage` when hosted main UI is unavailable; settings capability
 flags do not select the activity route. The document picker may be unavailable.

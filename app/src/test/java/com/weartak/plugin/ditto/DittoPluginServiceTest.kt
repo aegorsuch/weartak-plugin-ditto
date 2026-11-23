@@ -1,6 +1,7 @@
 package com.weartak.plugin.ditto
 
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
@@ -61,7 +62,7 @@ class DittoPluginServiceTest {
         if (groups != null) {
             val lifecycle = PluginLifecycleMachine()
             lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
-            return DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle) { groups }
+            return DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle, groupFactory = { groups })
         }
         val service = Robolectric.buildService(DittoPluginService::class.java).create().get()
         return service.onBind(Intent(WearTakPluginContract.ACTION_PLUGIN_SERVICE)) as DittoPluginBinder
@@ -200,20 +201,32 @@ class DittoPluginServiceTest {
         )
         assertTrue(info.exported)
         assertEquals(WearTakPluginContract.PERMISSION_BIND_PLUGIN, info.permission)
-        val activity = app.packageManager.getActivityInfo(
+        val groups = app.packageManager.getActivityInfo(
             ComponentName(app, GroupActivity::class.java), 0,
         )
-        assertTrue(activity.exported)
-        assertEquals(WearTakPluginContract.PERMISSION_BIND_PLUGIN, activity.permission)
+        assertFalse(groups.exported)
         val identityActivity = app.packageManager.getActivityInfo(
-            ComponentName(app, DittoIdentityActivity::class.java),
-            PackageManager.MATCH_DISABLED_COMPONENTS,
+            ComponentName(app, DittoIdentityActivity::class.java), 0,
         )
-        assertFalse(identityActivity.enabled)
-        assertFalse(identityActivity.exported)
+        assertTrue(identityActivity.enabled)
+        assertTrue(identityActivity.exported)
+        assertEquals(WearTakPluginContract.PERMISSION_BIND_PLUGIN, identityActivity.permission)
+        val meshPrompt = app.packageManager.getActivityInfo(
+            ComponentName(app, MeshPermissionActivity::class.java), 0,
+        )
+        assertTrue(meshPrompt.exported)
+        assertEquals(WearTakPluginContract.PERMISSION_BIND_PLUGIN, meshPrompt.permission)
+        assertEquals(
+            listOf(MeshPermissionActivity::class.java.name),
+            app.packageManager.queryIntentActivities(
+                Intent(MeshPermissionStatus.ACTION_REQUEST).setPackage(app.packageName), 0,
+            ).map { it.activityInfo.name },
+        )
         val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)
         assertNotNull(launch)
         assertEquals(Intent.ACTION_MAIN, launch!!.action)
+        assertEquals(DittoIdentityActivity::class.java.name, launch.component?.className)
+        assertEquals(R.drawable.ic_integration_ditto, app.applicationInfo.icon)
         val permission = app.packageManager.getPermissionInfo(info.permission, 0)
         assertEquals(
             PermissionInfo.PROTECTION_SIGNATURE,
@@ -313,31 +326,16 @@ class DittoPluginServiceTest {
                 is ViewGroup -> (0 until view.childCount).flatMap { buttons(view.getChildAt(it)) }
                 else -> emptyList()
             }
-            fun switches(view: View): List<Switch> = when (view) {
-                is Switch -> listOf(view)
-                is ViewGroup -> (0 until view.childCount).flatMap { switches(view.getChildAt(it)) }
-                else -> emptyList()
-            }
             val labels = buttons(activity.findViewById(android.R.id.content))
             assertTrue(labels.contains(activity.getString(R.string.group_create)))
             assertTrue(labels.contains(activity.getString(R.string.group_import)))
             assertTrue(labels.contains(activity.getString(R.string.group_export)))
-            val meshToggle = switches(activity.findViewById(android.R.id.content)).single()
-            assertEquals(activity.getString(R.string.mesh_permission_opt_in), meshToggle.text)
-            assertFalse(meshToggle.isChecked)
-            val permissionMessages = listOf(
-                R.string.mesh_permission_inactive,
-                R.string.mesh_permission_missing,
-                R.string.mesh_permission_ready_inactive,
-                R.string.mesh_permission_opted_out,
-                R.string.mesh_permission_request_error,
-            ).map(activity::getString)
-            assertTrue(permissionMessages.all {
-                it.contains("host", ignoreCase = true) ||
-                    it.contains("does not report runtime state", ignoreCase = true) ||
-                    it.contains("does not stop Ditto", ignoreCase = true)
-            })
-            assertTrue(permissionMessages.none { it.contains("sync is inactive", ignoreCase = true) })
+            fun switches(view: View): Int = when (view) {
+                is Switch -> 1
+                is ViewGroup -> (0 until view.childCount).sumOf { switches(view.getChildAt(it)) }
+                else -> 0
+            }
+            assertEquals(0, switches(activity.findViewById(android.R.id.content)))
             assertTrue(activity.getString(R.string.group_inactive_notice).contains("Other routes are not private"))
             val saved = Bundle()
             controller.saveInstanceState(saved)
@@ -701,6 +699,137 @@ class DittoPluginServiceTest {
         binder.registerHostCallback(IWearTakHostCallback.Stub.asInterface(Binder()))
         binder.initializePluginV2(init(), null, null)
         assertEquals(PluginLifecycleState.READY, binder.getStatus().state)
+    }
+
+    @Test
+    fun `pdl mode is exposed only to authenticated host and changes notify host callback`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        PdlModeStatus.update(null)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val modeExecutor = QueuedExecutor()
+        val binder = DittoPluginBinder(
+            RuntimeEnvironment.getApplication(),
+            lifecycle,
+            pdlModeReader = { IdentitySummary.Source.CUSTOM },
+            modeExecutor = modeExecutor,
+            meshPermissions = { MeshPermissionStatus.MISSING },
+        )
+        var notifications = 0
+        val callbackBinder = object : Binder() {
+            override fun onTransact(code: Int, data: android.os.Parcel, reply: android.os.Parcel?, flags: Int): Boolean {
+                if (code in FIRST_CALL_TRANSACTION..LAST_CALL_TRANSACTION) notifications++
+                return true
+            }
+        }
+        try {
+            binder.registerHostCallback(IWearTakHostCallback.Stub.asInterface(callbackBinder))
+            assertFalse(binder.getStatus().extras.containsKey(PdlModeStatus.KEY))
+            assertFalse(binder.getStatus().extras.containsKey(MeshPermissionStatus.KEY))
+            assertFalse(binder.getStatus().extras.containsKey(DittoPluginBinder.RUNTIME_STATE_V1))
+            binder.initializePluginV2(init(), null, null)
+            assertFalse(binder.getStatus().extras.containsKey(PdlModeStatus.KEY))
+            assertEquals(MeshPermissionStatus.MISSING, binder.getStatus().extras.getInt(MeshPermissionStatus.KEY))
+            notifications = 0
+            modeExecutor.runAll()
+            assertEquals(1, notifications)
+            val extras = binder.getStatus().extras
+            assertEquals(IdentitySummary.Source.CUSTOM.wireValue, extras.getInt(PdlModeStatus.KEY))
+            PdlModeStatus.update(IdentitySummary.Source.COMMUNITY)
+            assertEquals(1, notifications)
+            modeExecutor.runAll()
+            assertEquals(2, notifications)
+            assertEquals(IdentitySummary.Source.COMMUNITY.wireValue, binder.getStatus().extras.getInt(PdlModeStatus.KEY))
+            PdlModeStatus.update(IdentitySummary.Source.COMMUNITY)
+            modeExecutor.runAll()
+            assertEquals(2, notifications)
+
+            fun runtimeState() = binder.getStatus().extras.getInt(DittoPluginBinder.RUNTIME_STATE_V1)
+            assertEquals(DittoPluginBinder.RUNTIME_STOPPED, runtimeState())
+            binder.startPlugin()
+            modeExecutor.runAll()
+            val afterStart = notifications
+            assertTrue(afterStart > 2)
+            // Requested but unavailable runtime (and missing grants) stays requested, never STOPPED.
+            assertEquals(DittoPluginBinder.RUNTIME_FAILED, runtimeState())
+            binder.stopPlugin()
+            modeExecutor.runAll()
+            assertTrue(notifications > afterStart)
+            assertEquals(DittoPluginBinder.RUNTIME_STOPPED, runtimeState())
+        } finally {
+            binder.close()
+            PdlModeStatus.update(null)
+        }
+    }
+
+    @Test
+    fun `authenticated binder publishes production granted missing and declined mesh permissions`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val app = RuntimeEnvironment.getApplication()
+        val required = arrayOf(
+            "android.permission.BLUETOOTH_ADVERTISE",
+            "android.permission.BLUETOOTH_CONNECT",
+            "android.permission.BLUETOOTH_SCAN",
+        )
+        app.getSharedPreferences("ditto_mesh_permission_prompt", Context.MODE_PRIVATE).edit().clear().commit()
+        MeshPermissionStatus.resetForTest()
+        shadowOf(app).denyPermissions(*required)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val binder = DittoPluginBinder(app, lifecycle, modeExecutor = QueuedExecutor())
+        var notified = 0
+        val listener: () -> Unit = { notified++ }
+        MeshPermissionStatus.addListener(listener)
+        fun published() = binder.getStatus().extras.let {
+            if (it.containsKey(MeshPermissionStatus.KEY)) it.getInt(MeshPermissionStatus.KEY) else null
+        }
+        try {
+            assertNull(published())
+            binder.initializePluginV2(init(), null, null)
+            assertEquals(MeshPermissionStatus.MISSING, published())
+            val claim = MeshPermissionStatus.forApp(app).claimAutomaticPrompt()
+            assertEquals(MeshPermissionStatus.AutomaticPrompt.Show(required.toList()), claim)
+            assertEquals(MeshPermissionStatus.DECLINED, published())
+            // Granted in Android Settings; host reads status directly with no plugin screen.
+            val beforeExternalGrant = notified
+            shadowOf(app).grantPermissions(*required)
+            assertEquals(MeshPermissionStatus.GRANTED, published())
+            assertEquals(beforeExternalGrant + 1, notified)
+            assertEquals(MeshPermissionStatus.GRANTED, published())
+            assertEquals(beforeExternalGrant + 1, notified)
+        } finally {
+            MeshPermissionStatus.removeListener(listener)
+            binder.close()
+            MeshPermissionStatus.resetForTest()
+        }
+    }
+
+    @Test
+    fun `stale pdl mode read cannot overwrite newer saved selection`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        PdlModeStatus.update(null)
+        val lifecycle = PluginLifecycleMachine()
+        lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
+        val modeExecutor = QueuedExecutor()
+        val binder = DittoPluginBinder(
+            RuntimeEnvironment.getApplication(),
+            lifecycle,
+            pdlModeReader = { IdentitySummary.Source.CUSTOM },
+            modeExecutor = modeExecutor,
+        )
+        try {
+            binder.initializePluginV2(init(), null, null)
+            PdlModeStatus.update(IdentitySummary.Source.COMMUNITY)
+            modeExecutor.runAll()
+            assertEquals(IdentitySummary.Source.COMMUNITY.wireValue, PdlModeStatus.current())
+            assertEquals(IdentitySummary.Source.COMMUNITY.wireValue, binder.getStatus().extras.getInt(PdlModeStatus.KEY))
+        } finally {
+            binder.close()
+            PdlModeStatus.update(null)
+        }
     }
 
     @Test
