@@ -335,12 +335,19 @@ internal class PluginOnlyPliTransport(
         return true
     }
 
+    /**
+     * Every V1 stage reported here is terminal. The host frees its single pending slot inside this call and may
+     * dispatch the next message before it returns, so the local slot is released before reporting.
+     */
     private fun reportDelivery(item: Pending, stage: Int) {
         val active = synchronized(lock) {
             val current = session
             if (closed || pending !== item || current?.sessionId != item.request.sessionId ||
                 !connectionValid()
-            ) null else current
+            ) null else {
+                pending = null
+                current
+            }
         } ?: return
         val calls = BoundedSdkCalls(5_000)
         try {
