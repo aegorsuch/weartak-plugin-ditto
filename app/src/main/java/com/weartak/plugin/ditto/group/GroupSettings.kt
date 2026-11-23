@@ -60,7 +60,10 @@ internal class GroupSettings(
         try {
             groups.select(selected)
         } catch (error: Throwable) {
-            if (forward != previousForward) forwarding.setEnabled(previousForward)
+            // A failed rollback leaves the forwarding store poisoned, so later reads fail closed.
+            if (forward != previousForward) {
+                runCatching { forwarding.setEnabled(previousForward) }.onFailure(error::addSuppressed)
+            }
             throw error
         }
         return SettingsApplyResultParcel(

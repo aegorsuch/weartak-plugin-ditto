@@ -13,7 +13,7 @@ import android.content.SharedPreferences
 internal interface CotForwardingSetting {
     fun enabled(): Boolean
 
-    /** Returns false when the value could not be persisted. */
+    /** Returns false when the value could not be persisted; the setting then stays unavailable. */
     fun setEnabled(enabled: Boolean): Boolean
 
     companion object {
@@ -23,9 +23,33 @@ internal interface CotForwardingSetting {
             Prefs(context.getSharedPreferences("ditto-routing", Context.MODE_PRIVATE))
     }
 
+    /**
+     * A failed `commit()` may already have changed the in-memory value while the disk value is
+     * unknown, so any failure poisons this instance (like [PrivateGroups]) until the process restarts
+     * and reloads the persisted value. Reads then throw instead of reporting an unproven value.
+     */
     class Prefs(private val prefs: SharedPreferences) : CotForwardingSetting {
-        override fun enabled() = prefs.getBoolean(GroupSettings.FORWARD_FIELD, CotForwardingSetting.DEFAULT)
-        override fun setEnabled(enabled: Boolean) =
-            prefs.edit().putBoolean(GroupSettings.FORWARD_FIELD, enabled).commit()
+        private var failed = false
+
+        @Synchronized
+        override fun enabled(): Boolean {
+            checkHealthy()
+            return prefs.getBoolean(GroupSettings.FORWARD_FIELD, CotForwardingSetting.DEFAULT)
+        }
+
+        @Synchronized
+        override fun setEnabled(enabled: Boolean): Boolean {
+            checkHealthy()
+            val saved = try {
+                prefs.edit().putBoolean(GroupSettings.FORWARD_FIELD, enabled).commit()
+            } catch (error: RuntimeException) {
+                failed = true
+                throw IllegalStateException("Ditto routing setting unavailable", error)
+            }
+            if (!saved) failed = true
+            return saved
+        }
+
+        private fun checkHealthy() = check(!failed) { "Ditto routing setting unavailable" }
     }
 }

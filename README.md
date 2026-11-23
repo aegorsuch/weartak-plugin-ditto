@@ -263,7 +263,8 @@ Hosted settings also declare the Boolean TOGGLE `forwardOutboundCot` (default on
 Core requires before routing outbound chat, tracked alerts and marker journal records
 through Ditto and shows as the Ditto row in Network Preferences. It is stored in
 app-private preferences, supports partial patches without changing the group, and reports
-`SETTINGS_STORAGE_UNAVAILABLE` if it cannot be saved. It only selects routing; Ditto power,
+`SETTINGS_STORAGE_UNAVAILABLE` if it cannot be saved; after a failed save or rollback, settings
+reads fail closed until the plugin restarts and reloads the stored value. It only selects routing; Ditto power,
 consent and PLI stay with Core's separate Ditto enable policy. The plugin does not declare
 `receiveInboundCot`: former Core never bridged TAK-server or multicast CoT into Ditto.
 

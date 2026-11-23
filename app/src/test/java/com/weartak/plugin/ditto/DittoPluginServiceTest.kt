@@ -3,6 +3,7 @@ package com.weartak.plugin.ditto
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
@@ -50,6 +51,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowBinder
+import java.io.IOException
 import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.TimeUnit
 import javax.crypto.spec.SecretKeySpec
@@ -667,16 +669,48 @@ class DittoPluginServiceTest {
         assertEquals(groupId, full.values.getString(GroupSettings.GROUP_FIELD))
     }
 
+    /** Real prefs whose commit still updates memory, like Android, but reports the scripted disk result. */
+    private class CommitResultPrefs(
+        private val real: SharedPreferences,
+        private val results: ArrayDeque<Boolean>,
+    ) : SharedPreferences by real {
+        override fun edit(): SharedPreferences.Editor = ScriptedEditor(real.edit(), results)
+    }
+
+    private class ScriptedEditor(
+        private val delegate: SharedPreferences.Editor,
+        private val results: ArrayDeque<Boolean>,
+    ) : SharedPreferences.Editor by delegate {
+        override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor =
+            apply { delegate.putBoolean(key, value) }
+
+        override fun commit(): Boolean {
+            delegate.commit()
+            return results.removeFirst()
+        }
+    }
+
+    private class FailingGroupStorage : GroupBlobStore {
+        private var value: ByteArray? = null
+        var failWrites = false
+        override fun read(): ByteArray? = value?.copyOf()
+        override fun write(bytes: ByteArray) {
+            if (failWrites) throw IOException("disk full")
+            value = bytes.copyOf()
+        }
+    }
+
+    private fun routingPrefs(): SharedPreferences =
+        RuntimeEnvironment.getApplication().getSharedPreferences("ditto-routing-test", Context.MODE_PRIVATE)
+
     @Test
-    fun `forwardOutboundCot persistence failure is reported and leaves routing unchanged`() {
+    fun `failed forwardOutboundCot commit fails closed instead of reporting unproven value`() {
         installCaller(hostPackage, hostUid)
         ShadowBinder.setCallingUid(hostUid)
         val groups = PrivateGroups.open(TestGroupStorage(), SecretKeySpec(ByteArray(32) { 2 }, "AES"))
-        val failing = object : CotForwardingSetting {
-            override fun enabled() = true
-            override fun setEnabled(enabled: Boolean) = false
-        }
-        val binder = boundBinder(groups, failing)
+        val real = routingPrefs()
+        val setting = CotForwardingSetting.Prefs(CommitResultPrefs(real, ArrayDeque(listOf(false))))
+        val binder = boundBinder(groups, setting)
         binder.initializePluginV2(init(), null, null)
         val result = binder.applySettingsWithResult(
             Bundle().apply { putBoolean(GroupSettings.FORWARD_FIELD, false) },
@@ -685,7 +719,49 @@ class DittoPluginServiceTest {
         assertFalse(result.success)
         assertEquals(GroupSettings.FORWARD_FIELD, result.errors.single().fieldId)
         assertEquals("SETTINGS_STORAGE_UNAVAILABLE", result.errors.single().code)
-        assertTrue(binder.getSettingsValues().getBoolean(GroupSettings.FORWARD_FIELD, false))
+        // Android already changed the in-memory value; the setting must not report it.
+        assertFalse(real.getBoolean(GroupSettings.FORWARD_FIELD, true))
+        assertThrows(IllegalStateException::class.java) { setting.enabled() }
+        assertThrows(IllegalStateException::class.java) { binder.getSettingsValues() }
+        val retry = binder.applySettingsWithResult(
+            Bundle().apply { putBoolean(GroupSettings.FORWARD_FIELD, true) },
+            SettingsApplyMode.PARTIAL_PATCH,
+        )
+        assertFalse(retry.success)
+        assertEquals("GROUP_STORAGE_UNAVAILABLE", retry.errors.single().code)
+    }
+
+    @Test
+    fun `group write failure rolls forwardOutboundCot back or fails closed when rollback fails`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        for (rollbackSaved in listOf(true, false)) {
+            val storage = FailingGroupStorage()
+            val groups = PrivateGroups.open(storage, SecretKeySpec(ByteArray(32) { 2 }, "AES"))
+            groups.importMembership("SpringLake", ByteArray(16) { 1 }, ByteArray(32) { 3 })
+            val groupId = groups.options().last().id
+            val real = routingPrefs().also { it.edit().clear().commit() }
+            val setting = CotForwardingSetting.Prefs(CommitResultPrefs(real, ArrayDeque(listOf(true, rollbackSaved))))
+            val binder = boundBinder(groups, setting)
+            binder.initializePluginV2(init(), null, null)
+            storage.failWrites = true
+            val result = binder.applySettingsWithResult(
+                Bundle().apply {
+                    putString(GroupSettings.GROUP_FIELD, groupId)
+                    putBoolean(GroupSettings.FORWARD_FIELD, false)
+                },
+                SettingsApplyMode.PARTIAL_PATCH,
+            )
+            assertFalse(result.success)
+            assertEquals("GROUP_STORAGE_UNAVAILABLE", result.errors.single().code)
+            assertTrue(real.getBoolean(GroupSettings.FORWARD_FIELD, false))
+            if (rollbackSaved) {
+                assertTrue(setting.enabled())
+            } else {
+                assertThrows(IllegalStateException::class.java) { setting.enabled() }
+            }
+            assertThrows(IllegalStateException::class.java) { binder.getSettingsValues() }
+        }
     }
 
     @Test
