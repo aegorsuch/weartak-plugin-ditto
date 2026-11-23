@@ -19,7 +19,9 @@ import java.util.WeakHashMap
  *
  * The commit-failure latch is process-only. A failed disk commit cannot prove durable fencing across a process
  * restart: after restart the store reloads whatever reached disk, so a revision whose watermark was never persisted
- * may be offered again. Hosts must therefore still deduplicate by message identity; this journal only bounds replay.
+ * may be offered again. Each offer uses a fresh message UUID, so host V1 message-ID deduplication does not suppress
+ * such cross-attempt or cross-process replay: a duplicate chat can still be delivered after a failed disk commit
+ * followed by a process restart. This journal bounds replay; it does not guarantee exactly-once delivery.
  */
 internal class DittoReplayJournal(
     private val journal: SharedPreferences,
