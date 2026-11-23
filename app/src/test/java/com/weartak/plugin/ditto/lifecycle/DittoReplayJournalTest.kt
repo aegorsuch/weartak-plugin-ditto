@@ -29,7 +29,7 @@ class DittoReplayJournalTest {
 
     private fun chat(time: Long = now, id: String = "synthetic-msg", peer: String = "remote-peer",
                      sender: String = "remote-author") = mapOf<String, Any?>(
-        "_id" to id, "d" to sender, "e" to "REMOTE", "a" to peer, "room" to "All Chat Rooms",
+        "_id" to id, "_v" to 2, "_r" to false, "d" to sender, "e" to "REMOTE", "a" to peer, "room" to "All Chat Rooms",
         "roomId" to "All Chat Rooms", "parent" to "RootContactGroup", "msg" to "synthetic hello",
         "b" to time, "authorType" to "a-f-G-U-C", "authorLoc" to "38.0,-77.0",
     )
