@@ -14,6 +14,8 @@ import com.weartak.plugin.ditto.SdkGuardedRuntimeHandle
 import com.weartak.plugin.ditto.SdkGuardedRuntimeFactory
 import com.weartak.plugin.ditto.TrackerDittoOwnership
 import com.weartak.plugin.ditto.TrackerOwnershipRuntime
+import com.weartak.plugin.ditto.document.DittoCotXml
+import com.weartak.plugin.ditto.document.DittoMapDocument
 import com.weartak.plugin.ditto.document.DittoPliTransport
 import com.weartak.plugin.ditto.document.DittoPointLedger
 import com.weartak.plugin.ditto.document.DittoPointWriter
@@ -355,6 +357,41 @@ class DittoPluginEngineTest {
         assertEquals("marker-1", written[3]["_id"])
         assertEquals(true, written[3]["_r"])
         assertEquals(true, (written[3][DittoPointLedger.METADATA] as Map<*, *>)["deleted"])
+    }
+
+    @Test
+    fun `core emergency contact newline uses host sender as alert author`() {
+        var config = DittoTransportConfig::class.java.getConstructor().newInstance()
+        val groups = PrivateGroups.open(MemoryBlob(), SecretKeySpec(ByteArray(32) { 1 }, "AES"))
+        val engine = DittoPluginEngine(
+            Runtime(), { config }, { config = it }, { },
+            DittoTrackWriter(groups) { error("Alert CoT must not publish as PLI") },
+            { metadata },
+        )
+        fun alert(type: String, detail: String) = """
+            <event version="2.0" uid="alert-1" type="$type" time="2023-11-14T22:13:20Z"
+                start="2023-11-14T22:13:20Z" stale="2023-11-14T22:14:30Z" how="h-e" access="Undefined">
+              <point lat="38.0" lon="-77.0" hae="0.0" ce="5.0" le="7.0"/>
+              <detail>$detail</detail>
+            </event>
+        """.trimIndent()
+        val emergency = alert(
+            "b-a-o-tbl",
+            "<link uid=\"watch\" type=\"a-f-G-U-C\" relation=\"p-p\"/>" +
+                "<contact callsign=\"SENDER&#10;Manual Alert\"/>" +
+                "<emergency type=\"911 Alert\">SENDER</emergency>",
+        )
+        val cancel = alert("b-a-o-can", "<emergency cancel=\"true\">SENDER</emergency>")
+
+        val input = engine.alertInput(DittoCotXml.parseEvent(emergency), emergency, "watch", "Host Sender")
+        assertEquals("Host Sender", input.authorCallsign)
+        assertEquals("SENDER", input.eventCallsign)
+        DittoMapDocument.encode(input)
+
+        val fallback = engine.alertInput(DittoCotXml.parseEvent(cancel), cancel, "watch", " ")
+        assertEquals("watch", fallback.authorCallsign)
+        assertNull(fallback.eventCallsign)
+        DittoMapDocument.encode(fallback)
     }
 
     @Test
