@@ -259,6 +259,14 @@ Keystore AES key. A missing key, invalid file, or failed write fails closed rath
 than selecting Community. Group IDs are opaque and independent of display names.
 Authenticated host settings expose group names and IDs, not keys.
 
+Hosted settings also declare the Boolean TOGGLE `forwardOutboundCot` (default on), which
+Core requires before routing outbound chat, tracked alerts and marker journal records
+through Ditto and shows as the Ditto row in Network Preferences. It is stored in
+app-private preferences, supports partial patches without changing the group, and reports
+`SETTINGS_STORAGE_UNAVAILABLE` if it cannot be saved. It only selects routing; Ditto power,
+consent and PLI stay with Core's separate Ditto enable policy. The plugin does not declare
+`receiveInboundCot`: former Core never bridged TAK-server or multicast CoT into Ditto.
+
 The signature-permission-protected launcher activity is the Core-style Ditto identity
 page (Community/Custom PDL, PDL help, diagnostics). It uses the shared automatic
 prompt once, then shows an "Allow Ditto mesh" action while permissions are missing

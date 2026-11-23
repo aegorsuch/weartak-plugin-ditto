@@ -18,6 +18,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.Switch
+import com.weartak.plugin.ditto.group.CotForwardingSetting
 import com.weartak.plugin.ditto.group.GroupBlobStore
 import com.weartak.plugin.ditto.group.GroupSettings
 import com.weartak.plugin.ditto.group.PrivateGroups
@@ -30,6 +31,7 @@ import com.weartak.plugin.sdk.lifecycle.PluginLifecycleMachine
 import com.weartak.plugin.sdk.model.PluginInitParcel
 import com.weartak.plugin.sdk.model.PluginLifecycleState
 import com.weartak.plugin.sdk.model.SettingsApplyMode
+import com.weartak.plugin.sdk.model.SettingsFieldTypes
 import com.weartak.plugin.sdk.ditto.v1.DittoContractV1
 import com.weartak.plugin.sdk.ditto.v1.IDittoHostControlV1
 import com.weartak.plugin.sdk.routestatus.RouteConnectionState
@@ -58,11 +60,17 @@ class DittoPluginServiceTest {
     private val otherUid = 12346
     private val hostPackage = "example.host"
 
-    private fun boundBinder(groups: PrivateGroups? = null): DittoPluginBinder {
+    private fun boundBinder(groups: PrivateGroups? = null, forwarding: CotForwardingSetting? = null): DittoPluginBinder {
         if (groups != null) {
             val lifecycle = PluginLifecycleMachine()
             lifecycle.dispatch(PluginLifecycleEvent.BIND_ATTACHED)
-            return DittoPluginBinder(RuntimeEnvironment.getApplication(), lifecycle, groupFactory = { groups })
+            val app = RuntimeEnvironment.getApplication()
+            return DittoPluginBinder(
+                app,
+                lifecycle,
+                groupFactory = { groups },
+                cotForwarding = { forwarding ?: CotForwardingSetting.forApp(app) },
+            )
         }
         val service = Robolectric.buildService(DittoPluginService::class.java).create().get()
         return service.onBind(Intent(WearTakPluginContract.ACTION_PLUGIN_SERVICE)) as DittoPluginBinder
@@ -578,13 +586,16 @@ class DittoPluginServiceTest {
         binder.initializePluginV2(init(), null, null)
         val schema = binder.getSettingsSchema()
         assertTrue(SettingsSchemaContractValidator.validate(schema) is ContractValidationResult.Ok)
-        assertEquals(setOf("community", groupId), schema.fields.single().options.map { it.value }.toSet())
+        assertEquals(
+            setOf("community", groupId),
+            schema.fields.single { it.fieldId == GroupSettings.GROUP_FIELD }.options.map { it.value }.toSet(),
+        )
         val result = binder.applySettingsWithResult(
             Bundle().apply { putString(GroupSettings.GROUP_FIELD, groupId) },
             SettingsApplyMode.PARTIAL_PATCH,
         )
         assertTrue(result.success)
-        assertEquals(setOf(GroupSettings.GROUP_FIELD), result.values.keySet())
+        assertEquals(setOf(GroupSettings.GROUP_FIELD, GroupSettings.FORWARD_FIELD), result.values.keySet())
         assertEquals(groupId, PrivateGroups.open(storage, wrappingKey).selected())
         ShadowBinder.setCallingUid(otherUid)
         assertThrows(SecurityException::class.java) {
@@ -594,6 +605,87 @@ class DittoPluginServiceTest {
             )
         }
         assertEquals(groupId, groups.selected())
+    }
+
+    @Test
+    fun `hosted settings declare forwardOutboundCot toggle that Core requires for Ditto routes`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val storage = TestGroupStorage()
+        val wrappingKey = SecretKeySpec(ByteArray(32) { 2 }, "AES")
+        val groups = PrivateGroups.open(storage, wrappingKey)
+        groups.importMembership("SpringLake", ByteArray(16) { 1 }, ByteArray(32) { 3 })
+        val groupId = groups.options().last().id
+        groups.select(groupId)
+        val binder = boundBinder(groups)
+        binder.initializePluginV2(init(), null, null)
+        val schema = binder.getSettingsSchema()
+        assertTrue(SettingsSchemaContractValidator.validate(schema) is ContractValidationResult.Ok)
+        val toggle = schema.fields.single { it.fieldId == GroupSettings.FORWARD_FIELD }
+        assertEquals(SettingsFieldTypes.TOGGLE, toggle.fieldType)
+        assertEquals("true", toggle.defaultValueLiteral)
+        assertTrue(binder.getSettingsValues().getBoolean(GroupSettings.FORWARD_FIELD, false))
+
+        val off = binder.applySettingsWithResult(
+            Bundle().apply { putBoolean(GroupSettings.FORWARD_FIELD, false) },
+            SettingsApplyMode.PARTIAL_PATCH,
+        )
+        assertTrue(off.success)
+        assertTrue(off.anyValueChanged)
+        assertFalse(off.values.getBoolean(GroupSettings.FORWARD_FIELD, true))
+        assertEquals(groupId, off.values.getString(GroupSettings.GROUP_FIELD))
+        assertEquals(groupId, PrivateGroups.open(storage, wrappingKey).selected())
+        assertFalse(CotForwardingSetting.forApp(RuntimeEnvironment.getApplication()).enabled())
+
+        val groupOnly = binder.applySettingsWithResult(
+            Bundle().apply { putString(GroupSettings.GROUP_FIELD, "community") },
+            SettingsApplyMode.PARTIAL_PATCH,
+        )
+        assertTrue(groupOnly.success)
+        assertFalse(groupOnly.values.getBoolean(GroupSettings.FORWARD_FIELD, true))
+
+        val missingToggle = binder.applySettingsWithResult(
+            Bundle().apply { putString(GroupSettings.GROUP_FIELD, "community") },
+            SettingsApplyMode.FULL_REPLACEMENT,
+        )
+        assertFalse(missingToggle.success)
+        val wrongType = binder.applySettingsWithResult(
+            Bundle().apply { putString(GroupSettings.FORWARD_FIELD, "true") },
+            SettingsApplyMode.PARTIAL_PATCH,
+        )
+        assertFalse(wrongType.success)
+        assertEquals("INVALID_SETTINGS", wrongType.errors.single().code)
+        val full = binder.applySettingsWithResult(
+            Bundle().apply {
+                putString(GroupSettings.GROUP_FIELD, groupId)
+                putBoolean(GroupSettings.FORWARD_FIELD, true)
+            },
+            SettingsApplyMode.FULL_REPLACEMENT,
+        )
+        assertTrue(full.success)
+        assertTrue(full.values.getBoolean(GroupSettings.FORWARD_FIELD, false))
+        assertEquals(groupId, full.values.getString(GroupSettings.GROUP_FIELD))
+    }
+
+    @Test
+    fun `forwardOutboundCot persistence failure is reported and leaves routing unchanged`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val groups = PrivateGroups.open(TestGroupStorage(), SecretKeySpec(ByteArray(32) { 2 }, "AES"))
+        val failing = object : CotForwardingSetting {
+            override fun enabled() = true
+            override fun setEnabled(enabled: Boolean) = false
+        }
+        val binder = boundBinder(groups, failing)
+        binder.initializePluginV2(init(), null, null)
+        val result = binder.applySettingsWithResult(
+            Bundle().apply { putBoolean(GroupSettings.FORWARD_FIELD, false) },
+            SettingsApplyMode.PARTIAL_PATCH,
+        )
+        assertFalse(result.success)
+        assertEquals(GroupSettings.FORWARD_FIELD, result.errors.single().fieldId)
+        assertEquals("SETTINGS_STORAGE_UNAVAILABLE", result.errors.single().code)
+        assertTrue(binder.getSettingsValues().getBoolean(GroupSettings.FORWARD_FIELD, false))
     }
 
     @Test
