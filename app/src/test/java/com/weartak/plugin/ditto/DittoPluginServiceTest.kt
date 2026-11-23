@@ -700,16 +700,16 @@ class DittoPluginServiceTest {
         }
     }
 
-    private fun routingPrefs(): SharedPreferences =
-        RuntimeEnvironment.getApplication().getSharedPreferences("ditto-routing-test", Context.MODE_PRIVATE)
+    private fun routingPrefs(file: String): SharedPreferences =
+        RuntimeEnvironment.getApplication().getSharedPreferences(file, Context.MODE_PRIVATE)
 
     @Test
     fun `failed forwardOutboundCot commit fails closed instead of reporting unproven value`() {
         installCaller(hostPackage, hostUid)
         ShadowBinder.setCallingUid(hostUid)
         val groups = PrivateGroups.open(TestGroupStorage(), SecretKeySpec(ByteArray(32) { 2 }, "AES"))
-        val real = routingPrefs()
-        val setting = CotForwardingSetting.Prefs(CommitResultPrefs(real, ArrayDeque(listOf(false))))
+        val real = routingPrefs("ditto-routing-commit-test")
+        val setting = CotForwardingSetting.Prefs(CommitResultPrefs(real, ArrayDeque(listOf(false))), poisonKey = real)
         val binder = boundBinder(groups, setting)
         binder.initializePluginV2(init(), null, null)
         val result = binder.applySettingsWithResult(
@@ -729,6 +729,56 @@ class DittoPluginServiceTest {
         )
         assertFalse(retry.success)
         assertEquals("GROUP_STORAGE_UNAVAILABLE", retry.errors.single().code)
+        // A rebind creates a fresh binder and setting over Android's process-cached prefs; poison must survive.
+        val app = RuntimeEnvironment.getApplication()
+        val rebound = DittoPluginBinder(
+            app,
+            PluginLifecycleMachine().apply { dispatch(PluginLifecycleEvent.BIND_ATTACHED) },
+            groupFactory = { groups },
+            cotForwarding = { CotForwardingSetting.forApp(app, "ditto-routing-commit-test") },
+        )
+        rebound.initializePluginV2(init(), null, null)
+        assertThrows(IllegalStateException::class.java) { rebound.getSettingsValues() }
+        assertFalse(
+            rebound.applySettingsWithResult(
+                Bundle().apply { putBoolean(GroupSettings.FORWARD_FIELD, true) },
+                SettingsApplyMode.PARTIAL_PATCH,
+            ).success,
+        )
+        assertThrows(IllegalStateException::class.java) {
+            CotForwardingSetting.forApp(app, "ditto-routing-commit-test").enabled()
+        }
+    }
+
+    @Test
+    fun `rollback that reports unsaved or throws is attached to the group failure`() {
+        for (rollback in listOf<Boolean?>(false, null)) {
+            val storage = FailingGroupStorage()
+            val groups = PrivateGroups.open(storage, SecretKeySpec(ByteArray(32) { 2 }, "AES"))
+            groups.importMembership("SpringLake", ByteArray(16) { 1 }, ByteArray(32) { 3 })
+            val groupId = groups.options().last().id
+            val forwarding = object : CotForwardingSetting {
+                var value = true
+                override fun enabled() = value
+                override fun setEnabled(enabled: Boolean): Boolean {
+                    if (enabled) return rollback ?: throw IllegalStateException("rollback threw")
+                    value = enabled
+                    return true
+                }
+            }
+            storage.failWrites = true
+            val error = assertThrows(IllegalStateException::class.java) {
+                GroupSettings(groups, forwarding).apply(
+                    Bundle().apply {
+                        putString(GroupSettings.GROUP_FIELD, groupId)
+                        putBoolean(GroupSettings.FORWARD_FIELD, false)
+                    },
+                    SettingsApplyMode.PARTIAL_PATCH,
+                )
+            }
+            val expected = if (rollback == false) "Ditto routing rollback not saved" else "rollback threw"
+            assertEquals(expected, error.suppressed.single().message)
+        }
     }
 
     @Test
@@ -740,8 +790,11 @@ class DittoPluginServiceTest {
             val groups = PrivateGroups.open(storage, SecretKeySpec(ByteArray(32) { 2 }, "AES"))
             groups.importMembership("SpringLake", ByteArray(16) { 1 }, ByteArray(32) { 3 })
             val groupId = groups.options().last().id
-            val real = routingPrefs().also { it.edit().clear().commit() }
-            val setting = CotForwardingSetting.Prefs(CommitResultPrefs(real, ArrayDeque(listOf(true, rollbackSaved))))
+            val real = routingPrefs("ditto-routing-rollback-$rollbackSaved")
+            val setting = CotForwardingSetting.Prefs(
+                CommitResultPrefs(real, ArrayDeque(listOf(true, rollbackSaved))),
+                poisonKey = real,
+            )
             val binder = boundBinder(groups, setting)
             binder.initializePluginV2(init(), null, null)
             storage.failWrites = true

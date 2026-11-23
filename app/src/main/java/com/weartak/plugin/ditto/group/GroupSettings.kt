@@ -62,7 +62,13 @@ internal class GroupSettings(
         } catch (error: Throwable) {
             // A failed rollback leaves the forwarding store poisoned, so later reads fail closed.
             if (forward != previousForward) {
-                runCatching { forwarding.setEnabled(previousForward) }.onFailure(error::addSuppressed)
+                val restored = try {
+                    forwarding.setEnabled(previousForward)
+                } catch (rollback: Exception) {
+                    error.addSuppressed(rollback)
+                    null
+                }
+                if (restored == false) error.addSuppressed(IllegalStateException("Ditto routing rollback not saved"))
             }
             throw error
         }

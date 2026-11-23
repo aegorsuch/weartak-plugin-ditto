@@ -3,6 +3,8 @@ package com.weartak.plugin.ditto.group
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
  * Wearer's Ditto route switch in Core Network Preferences (`forwardOutboundCot`). Ditto power and
@@ -19,37 +21,45 @@ internal interface CotForwardingSetting {
     companion object {
         const val DEFAULT = true
 
-        fun forApp(context: Context): CotForwardingSetting =
-            Prefs(context.getSharedPreferences("ditto-routing", Context.MODE_PRIVATE))
+        const val PREFS_FILE = "ditto-routing"
+
+        fun forApp(context: Context, file: String = PREFS_FILE): CotForwardingSetting =
+            Prefs(context.getSharedPreferences(file, Context.MODE_PRIVATE))
     }
 
     /**
-     * A failed `commit()` may already have changed the in-memory value while the disk value is
-     * unknown, so any failure poisons this instance (like [PrivateGroups]) until the process restarts
-     * and reloads the persisted value. Reads then throw instead of reporting an unproven value.
+     * A failed `commit()` may already have changed Android's cached in-memory value while the disk
+     * value is unknown. Android caches one [SharedPreferences] per file for the process lifetime, so
+     * failure poisons that cached instance process-wide, not just this wrapper: binders created on a
+     * later rebind share the poison and fail closed until the process restarts and reloads disk.
+     * [poisonKey] lets tests wrap the cached instance while keeping its identity.
      */
-    class Prefs(private val prefs: SharedPreferences) : CotForwardingSetting {
-        private var failed = false
-
-        @Synchronized
-        override fun enabled(): Boolean {
+    class Prefs(
+        private val prefs: SharedPreferences,
+        private val poisonKey: Any = prefs,
+    ) : CotForwardingSetting {
+        override fun enabled(): Boolean = synchronized(lock) {
             checkHealthy()
-            return prefs.getBoolean(GroupSettings.FORWARD_FIELD, CotForwardingSetting.DEFAULT)
+            prefs.getBoolean(GroupSettings.FORWARD_FIELD, CotForwardingSetting.DEFAULT)
         }
 
-        @Synchronized
-        override fun setEnabled(enabled: Boolean): Boolean {
+        override fun setEnabled(enabled: Boolean): Boolean = synchronized(lock) {
             checkHealthy()
             val saved = try {
                 prefs.edit().putBoolean(GroupSettings.FORWARD_FIELD, enabled).commit()
             } catch (error: RuntimeException) {
-                failed = true
+                poisoned.add(poisonKey)
                 throw IllegalStateException("Ditto routing setting unavailable", error)
             }
-            if (!saved) failed = true
-            return saved
+            if (!saved) poisoned.add(poisonKey)
+            saved
         }
 
-        private fun checkHealthy() = check(!failed) { "Ditto routing setting unavailable" }
+        private fun checkHealthy() = check(poisonKey !in poisoned) { "Ditto routing setting unavailable" }
+
+        private companion object {
+            val lock = Any()
+            val poisoned: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
+        }
     }
 }
