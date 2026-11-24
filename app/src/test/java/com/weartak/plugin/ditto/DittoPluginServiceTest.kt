@@ -322,7 +322,7 @@ class DittoPluginServiceTest {
     }
 
     @Test
-    fun `group screen protects its window and exposes local controls`() {
+    fun `group screen allows screenshots and exposes local controls`() {
         val restored = Bundle().apply {
             putString("pendingImportName", "Lake")
             putString("waitingForExport", "a".repeat(32))
@@ -330,7 +330,7 @@ class DittoPluginServiceTest {
         val controller = Robolectric.buildActivity(GroupActivity::class.java).create(restored)
         try {
             val activity = controller.get()
-            assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
             fun buttons(view: View): List<String> = when (view) {
                 is Button -> listOf(view.text.toString())
                 is ViewGroup -> (0 until view.childCount).flatMap { buttons(view.getChildAt(it)) }

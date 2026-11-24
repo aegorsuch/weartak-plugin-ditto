@@ -61,11 +61,12 @@ class DittoIdentityActivityTest {
                 Thread.sleep(10)
             }
             assertEquals(IdentitySummary.Source.NONE.wireValue, PdlModeStatus.current())
-            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+            assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
             val request = checkNotNull(shadowOf(activity).lastRequestedPermission)
             assertArrayEquals(arrayOf("android.permission.BLUETOOTH_SCAN"), request.requestedPermissions)
             controller.pause().resume()
             idle()
+            assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
             assertSame(request, shadowOf(activity).lastRequestedPermission)
         } finally {
             controller.pause().stop().destroy()

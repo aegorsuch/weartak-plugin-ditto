@@ -8,7 +8,6 @@ import android.content.Intent
 import android.os.Bundle
 import android.text.InputFilter
 import android.view.View
-import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -39,7 +38,6 @@ class GroupActivity : Activity() {
         super.onCreate(savedInstanceState)
         pendingImportName = savedInstanceState?.getString("pendingImportName")
         waitingForExport = savedInstanceState?.getString("waitingForExport")
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (20 * resources.displayMetrics.density).toInt()

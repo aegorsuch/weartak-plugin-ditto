@@ -278,6 +278,8 @@ watch-local creation,
 selection, invitation import and deliberate export. Core currently falls back to
 `getLaunchIntentForPackage` when hosted main UI is unavailable; settings capability
 flags do not select the activity route. The document picker may be unavailable.
+Ditto screens allow screenshots, including identity and group screens. Custom PDL entry
+remains masked; screenshots may still expose other visible information.
 Invitations contain the group key: export requires a warning and destination choice,
 and import warns that the provider can access it. A selected provider may upload it;
 use only trusted providers and a trusted transfer channel. Partial exports can also
