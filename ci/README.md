@@ -19,11 +19,11 @@ The generated `.gradle/wear-version.properties` is private job workspace input,
 not a downloadable artifact or user-configurable version override. Each CI job
 deletes any previous copy before authenticating the source. Gradle validates the
 canonical values again. CI and builds with production signing inputs never use
-the unsigned local fallback (`5.8.4-dev`, code `5840000`).
+the unsigned local fallback (`5.9.0-dev`, code `5900000`).
 
 CI version names use `<host version>-p<IID>+<first eight plugin SHA characters>`,
-for example `5.8.4-p42+abcdef01`. Codes use `baseVersionCode * 10000 + IID`,
-for example `5840042`. IID must be 1 through 9999; larger IIDs require an
+for example `5.9.0-p42+abcdef01`. Codes use `baseVersionCode * 10000 + IID`,
+for example `5900042`. IID must be 1 through 9999; larger IIDs require an
 explicit versioning migration, never wraparound. Codes above Android's
 2100000000 limit are rejected. The IID always belongs to this plugin project,
 not the host pipeline.

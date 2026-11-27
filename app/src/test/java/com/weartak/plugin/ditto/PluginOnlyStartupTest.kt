@@ -350,6 +350,32 @@ class PluginOnlyStartupTest {
     }
 
     @Test
+    fun `community default and saved selections survive startup`() {
+        val community = testPdl("community")
+        val custom = testPdl("custom")
+        val storage = Storage()
+        val store = PdlMigrationStore(storage, SecretKeySpec(ByteArray(32) { 8 }, "AES"))
+        val selection = PluginOnlyIdentitySelection(
+            community,
+            { storage.read() != null },
+            { store.selectedIdentity() },
+        )
+
+        selection.refresh()
+        assertEquals(community, selection.selectedIdentity())
+        store.initializeStandalone(community)
+        selection.refresh()
+        assertEquals(community, selection.selectedIdentity())
+
+        PdlOwnedSettings.local({ store }, { community }).saveCustom(custom)
+        selection.refresh()
+        assertEquals(custom, selection.selectedIdentity())
+        PdlOwnedSettings.local({ store }, { community }).selectCommunity()
+        selection.refresh()
+        assertEquals(community, selection.selectedIdentity())
+    }
+
+    @Test
     fun `same binding restart reloads custom identity saved after first start`() {
         val executor = Executors.newSingleThreadExecutor()
         val community = testPdl("community")
