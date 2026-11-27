@@ -350,14 +350,41 @@ class PluginOnlyStartupTest {
     }
 
     @Test
-    fun `startup waits for local identity and reloads changes on restart`() {
-        val executor = Executors.newSingleThreadExecutor()
+    fun `community default and saved selections survive startup`() {
+        val community = testPdl("community")
         val custom = testPdl("custom")
-        val replacement = testPdl("replacement")
+        val storage = Storage()
+        val store = PdlMigrationStore(storage, SecretKeySpec(ByteArray(32) { 8 }, "AES"))
+        val selection = PluginOnlyIdentitySelection(
+            community,
+            { storage.read() != null },
+            { store.selectedIdentity() },
+        )
+
+        selection.refresh()
+        assertEquals(community, selection.selectedIdentity())
+        store.initializeStandalone(community)
+        selection.refresh()
+        assertEquals(community, selection.selectedIdentity())
+
+        PdlOwnedSettings.local({ store }, { community }).saveCustom(custom)
+        selection.refresh()
+        assertEquals(custom, selection.selectedIdentity())
+        PdlOwnedSettings.local({ store }, { community }).selectCommunity()
+        selection.refresh()
+        assertEquals(community, selection.selectedIdentity())
+    }
+
+    @Test
+    fun `same binding restart reloads custom identity saved after first start`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val community = testPdl("community")
+        val custom = testPdl("custom")
         val storage = Storage()
         val store = PdlMigrationStore(storage, SecretKeySpec(ByteArray(32) { 7 }, "AES"))
-        val settings = PdlOwnedSettings.local({ store }, { "" })
+        val settings = PdlOwnedSettings.local({ store }, { community })
         val selection = PluginOnlyIdentitySelection(
+            community,
             { storage.read() != null },
             { store.selectedIdentity() },
         )
@@ -380,22 +407,17 @@ class PluginOnlyStartupTest {
             startup.initialize(123, "host", extras(Identity()), Control())
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
-            assertTrue(usedIdentities.isEmpty())
-            assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
-
-            store.initializeStandalone("")
-            settings.saveCustom(custom)
-            startup.start()
-            executor.submit {}.get(5, TimeUnit.SECONDS)
-            assertEquals(listOf(custom), usedIdentities)
-            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertEquals(listOf(community), usedIdentities)
 
             startup.stop()
             executor.submit {}.get(5, TimeUnit.SECONDS)
-            settings.saveCustom(replacement)
+            assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
+
+            store.initializeStandalone(community)
+            settings.saveCustom(custom)
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
-            assertEquals(listOf(custom, replacement), usedIdentities)
+            assertEquals(listOf(community, custom), usedIdentities)
             assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
         } finally {
             startup.close()

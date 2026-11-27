@@ -40,13 +40,18 @@ internal interface PluginOnlyEngine : AutoCloseable {
 }
 
 internal class PluginOnlyIdentitySelection(
+    private val defaultIdentity: String,
     private val hasStoredSettings: () -> Boolean,
     private val storedIdentity: () -> String?,
 ) {
     @Volatile private var selected: String? = null
 
     fun refresh() {
-        selected = if (hasStoredSettings()) storedIdentity() else null
+        selected = if (hasStoredSettings()) {
+            storedIdentity()
+        } else {
+            defaultIdentity.takeIf(String::isNotBlank)
+        }
     }
 
     fun isConfigured(): Boolean = !selected.isNullOrBlank()
@@ -600,11 +605,17 @@ internal class PluginOnlyStartup(
             val trust = CommunityHostTrust(context.packageManager)
             val settings by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
                 PdlMigrationStore.forApp(context).also {
-                    it.initializeStandalone("")
+                    it.initializeStandalone(BuildConfig.DITTO_COMMUNITY_IDENTITY)
                 }
             }
             val identitySelection = PluginOnlyIdentitySelection(
-                { PdlMigrationStore.hasAppState(context) },
+                BuildConfig.DITTO_COMMUNITY_IDENTITY,
+                {
+                    PdlMigrationStore.hasAppState(
+                        context,
+                        verifyMissingState = BuildConfig.DITTO_COMMUNITY_IDENTITY.isNotBlank(),
+                    )
+                },
                 { settings.selectedIdentity() },
             )
             return PluginOnlyStartup(

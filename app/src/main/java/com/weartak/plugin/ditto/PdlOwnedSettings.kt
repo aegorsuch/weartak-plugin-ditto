@@ -85,10 +85,10 @@ internal class PdlOwnedSettings(
             val app = context.applicationContext
             val store by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
                 PdlMigrationStore.forApp(app).also {
-                    it.initializeStandalone("")
+                    it.initializeStandalone(BuildConfig.DITTO_COMMUNITY_IDENTITY)
                 }
             }
-            return local({ store }, { "" })
+            return local({ store }, { BuildConfig.DITTO_COMMUNITY_IDENTITY })
         }
 
         fun local(

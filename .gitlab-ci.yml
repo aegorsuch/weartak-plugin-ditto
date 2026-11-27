@@ -51,16 +51,10 @@ plugin_tests:
       unset CI_JOB_TOKEN
       trap 'rm -f "$SDK_AAR"; rm -rf "$GRADLE_ROOT"' EXIT
       sh ci/test_sdk_transition_fake.sh "$SDK_AAR"
-      mkdir -p .gradle/identity-canary
-      javac -d .gradle/identity-canary ci/ApkIdentityCanary.java ci/ApkIdentityCanaryTest.java
-      java -cp .gradle/identity-canary ApkIdentityCanaryTest
-      export DITTO_COMMUNITY_IDENTITY=WEARTAK_SYNTHETIC_IDENTITY_CANARY_364
       "$GRADLE_USER_HOME/wrapper/dists/gradle-8.14.5-bin/690y85m0j9nfaub7xoiayko8a/gradle-8.14.5/bin/gradle" \
         --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process \
         "-PweartakPluginSdkAar=$SDK_AAR" \
         :app:assembleDebug :app:testDebugUnitTest :app:testReleaseUnitTest --console=plain
-      unset DITTO_COMMUNITY_IDENTITY
-      java -cp .gradle/identity-canary ApkIdentityCanary app/build/outputs/apk/debug/app-debug.apk
   artifacts:
     when: always
     expire_in: 7 days
@@ -84,11 +78,11 @@ signed_default_branch_build:
     - |
       set +x
       set -eu
-      unset DITTO_COMMUNITY_IDENTITY
       [ -n "${WEARTAK_RELEASE_KEYSTORE_B64:-}" ] || { echo "ERROR: WEARTAK_RELEASE_KEYSTORE_B64 missing"; exit 1; }
       [ -n "${RELEASE_STORE_PASSWORD:-}" ] || { echo "ERROR: RELEASE_STORE_PASSWORD missing"; exit 1; }
       [ -n "${RELEASE_KEY_ALIAS:-}" ] || { echo "ERROR: RELEASE_KEY_ALIAS missing"; exit 1; }
       [ -n "${RELEASE_KEY_PASSWORD:-}" ] || { echo "ERROR: RELEASE_KEY_PASSWORD missing"; exit 1; }
+      [ -n "${DITTO_COMMUNITY_IDENTITY:-}" ] || { echo "ERROR: DITTO_COMMUNITY_IDENTITY missing"; exit 1; }
       (
         unset WEARTAK_RELEASE_KEYSTORE_B64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD DITTO_COMMUNITY_IDENTITY
         sh ci/prepare_wear_version.sh

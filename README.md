@@ -2,8 +2,8 @@
 
 ## Purpose and Capabilities
 
-Standalone Wear OS plugin source for the Ditto extraction. When configured with a
-locally provisioned PDL and connected to a
+Standalone Wear OS plugin source for the Ditto extraction. When configured with its
+plugin-owned COMMUNITY identity or a custom PDL in settings and connected to a
 compatible authenticated host, it provisions and starts its own Ditto runtime. It
 routes PLI, chat, alerts, and marker CoT over `ditto-v1`, with point changes recorded
 in plugin-owned storage.
@@ -23,9 +23,8 @@ and cannot be updated in place by this package.
 The plugin consumes pinned public WearTAK plugin SDK contracts. Startup requires
 plugin-only v1 plus Transport v1 and Point v1 controls in authenticated host extras;
 older hosts fail closed. The separate package owns encrypted PDL selection and
-storage; fresh installs require a PDL entered in plugin settings. Previously saved
-COMMUNITY identities remain selectable, but no identity is embedded in the APK.
-Identity changes apply on the next host start, while the host controls
+storage; users can select the embedded COMMUNITY PDL or enter a custom PDL in external
+settings. Identity changes apply on the next host start, while the host controls
 whether the runtime runs. Authenticated plugin status exposes only the non-secret
 selection mode as Int extra `com.weartak.plugin.ditto.pdlMode.v1` (1 = Community,
 2 = Private/custom, 3 = Not configured; absent = unknown) and notifies the registered
@@ -224,8 +223,8 @@ update removes it.
 
 The SDK-backed factory requires explicit SharedKey provisioning and uses the public
 identity-based constructor in Ditto `4.14.7`. Exact parity with core's database and
-connect settings remains unverified. Obtain PDLs through a trusted channel; never log
-or commit them. The plugin does not read identity or history from the host.
+connect settings remains unverified. The PDL is a protected build input; never log or
+commit it. The plugin does not read identity or history from the host.
 
 An unwired power policy mirrors core's off-wrist, low-battery, sleep and power-save
 suppression, charging and alert overrides, and 60-second alert grace. Its inputs are

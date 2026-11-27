@@ -63,16 +63,22 @@ These checks use synthetic credentials and do not establish live CI access.
 
 ## Release readiness
 
-The plugin no longer reads or embeds `DITTO_COMMUNITY_IDENTITY` at build time.
-The signed job clears this legacy variable before building. Fresh installs require a
-locally entered PDL; previously saved community identities remain available.
-Settings are stored encrypted and apply on the next host start. Migration remains
-inactive. Do not commit a PDL or print one in job logs.
-
-The test job supplies a synthetic identity canary to Gradle and checks the debug APK
-entries for it. This detects accidental reintroduction of that input, not all possible
-credential exposures. Older signed APKs may contain the previously embedded identity;
-their distribution and credential rotation require identity-owner review.
+The protected signed build requires `DITTO_COMMUNITY_IDENTITY`, matching core's
+Community PDL input. The signed job consumes it as a GitLab CI environment
+variable, checks that it is present, and embeds it in `BuildConfig` and the APK.
+The plugin runtime uses this plugin-owned PDL; it does not read identity from the
+host. Anyone with the APK can recover the embedded value, so masking protects logs
+and CI configuration only, not the credential from APK recipients. Configure the
+variable as protected and masked in project/group CI settings. Authorized
+metadata-only verification confirmed the plugin project variable is present, protected,
+masked, raw, and scoped to `*`; the value was never printed, committed, or persisted
+to files. The protected-main signed build runs after merge and must still verify
+that the configured input is consumed successfully before any signed artifact is
+treated as release-ready.
+Unsigned CI tests clear the variable before building. Users can select the embedded
+COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encrypted
+and apply on the next host start. Migration remains inactive. Do not commit the value
+or print it in job logs.
 
 The protected-main signed build is a post-merge release/install gate, not a prerequisite
 for merging the source change. It must confirm the merged source SHA, canonical version,
