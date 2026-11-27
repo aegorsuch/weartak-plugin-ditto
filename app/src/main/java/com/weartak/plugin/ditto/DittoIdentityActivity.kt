@@ -298,9 +298,15 @@ private fun DittoIdentityPage(
                         modifier = Modifier.fillMaxWidth().testTag("ditto-pdl-community"),
                         selected = selected == IdentitySummary.Source.COMMUNITY,
                         onClick = { onCommunity() },
-                        enabled = enabled,
+                        enabled = enabled && view?.hasCommunity == true,
                         label = { Text(stringResource(R.string.community_pdl), maxLines = 3, overflow = TextOverflow.Ellipsis) },
-                        secondaryLabel = { Text(stringResource(R.string.community_pdl), maxLines = 3, overflow = TextOverflow.Ellipsis) },
+                        secondaryLabel = {
+                            Text(
+                                stringResource(if (view?.hasCommunity == true) R.string.community_pdl else R.string.community_pdl_unavailable),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                         shape = RoundedCornerShape(20.dp, 20.dp, 0.dp, 0.dp),
                     )
                 }

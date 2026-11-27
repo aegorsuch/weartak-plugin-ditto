@@ -67,6 +67,8 @@ class PdlOwnedSettingsTest {
         val settings = PdlOwnedSettings.local({ store }, { "" }, { 1_000 })
 
         assertNull(store.selectedIdentity())
+        assertFalse(settings.snapshot().hasCommunity)
+        assertThrows(IllegalArgumentException::class.java) { settings.selectCommunity() }
         assertEquals(IdentitySummary.Source.NONE, settings.snapshot().identitySummarySource())
         val custom = identity("standalone")
         assertEquals(PdlSource.CUSTOM, settings.saveCustom(custom).source)
@@ -79,6 +81,20 @@ class PdlOwnedSettingsTest {
         assertThrows(IllegalStateException::class.java) {
             restored.stage("migration", ByteArray(16), PdlSelection(PdlSource.COMMUNITY, identity("other")))
         }
+    }
+
+    @Test
+    fun `standalone initialization preserves previously stored community identity`() {
+        val store = PdlMigrationStore(Storage(), SecretKeySpec(ByteArray(32) { 3 }, "AES"))
+        val previous = identity("previous")
+        store.initializeStandalone(previous)
+        store.initializeStandalone("")
+        val settings = PdlOwnedSettings.local({ store }, { "" }, { 1_000 })
+        assertTrue(settings.snapshot().hasCommunity)
+        assertEquals(previous, store.selectedIdentity())
+        settings.saveCustom(identity("custom"))
+        settings.selectCommunity()
+        assertEquals(previous, store.selectedIdentity())
     }
 
     @Test

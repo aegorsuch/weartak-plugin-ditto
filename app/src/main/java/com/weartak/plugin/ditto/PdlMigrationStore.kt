@@ -449,11 +449,10 @@ internal class PdlMigrationStore(
             instance = it
         }
 
-        fun hasAppState(context: Context, verifyMissingState: Boolean = true): Boolean {
+        fun hasAppState(context: Context): Boolean {
             val file = File(context.applicationContext.noBackupFilesDir, STORE_FILE)
             val hasFile = file.exists()
             check(!hasFile || file.isFile) { "Invalid PDL storage path" }
-            if (!hasFile && !verifyMissingState) return false
             val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             val hasKey = keyStore.containsAlias(KEY_ALIAS)
             check(hasFile == hasKey) { "PDL storage or key missing" }

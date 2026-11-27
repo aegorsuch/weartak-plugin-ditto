@@ -30,7 +30,7 @@ case "$1" in
     rev-parse) printf '%s\n' '1111111111111111111111111111111111111111' ;;
     show)
         [ "$2" = "1111111111111111111111111111111111111111:wear-version.properties" ]
-        printf 'versionName=5.8.4\nbaseVersionCode=584\n'
+        printf 'versionName=5.9.0\nbaseVersionCode=590\n'
         ;;
     *) exit 1 ;;
 esac
@@ -42,7 +42,7 @@ chmod 700 "$WORK_ROOT/bin/git"
     export CI_COMMIT_SHA=abcdef0122222222222222222222222222222222
     export WEARTAK_VERSION_SOURCE_PROJECT_ID=6739
     export WEARTAK_VERSION_SOURCE_SHA=1111111111111111111111111111111111111111
-    export WEARTAK_VERSION_NAME=5.8.4 WEARTAK_BASE_VERSION_CODE=584
+    export WEARTAK_VERSION_NAME=5.9.0 WEARTAK_BASE_VERSION_CODE=590
     sh "$ROOT/ci/prepare_wear_version.sh"
     [ -s "$FIXTURE/.gradle/wear-version.properties" ]
     export FAIL_FETCH=true

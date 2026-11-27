@@ -350,15 +350,14 @@ class PluginOnlyStartupTest {
     }
 
     @Test
-    fun `same binding restart reloads custom identity saved after first start`() {
+    fun `startup waits for local identity and reloads changes on restart`() {
         val executor = Executors.newSingleThreadExecutor()
-        val community = testPdl("community")
         val custom = testPdl("custom")
+        val replacement = testPdl("replacement")
         val storage = Storage()
         val store = PdlMigrationStore(storage, SecretKeySpec(ByteArray(32) { 7 }, "AES"))
-        val settings = PdlOwnedSettings.local({ store }, { community })
+        val settings = PdlOwnedSettings.local({ store }, { "" })
         val selection = PluginOnlyIdentitySelection(
-            community,
             { storage.read() != null },
             { store.selectedIdentity() },
         )
@@ -381,17 +380,22 @@ class PluginOnlyStartupTest {
             startup.initialize(123, "host", extras(Identity()), Control())
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
-            assertEquals(listOf(community), usedIdentities)
-
-            startup.stop()
-            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertTrue(usedIdentities.isEmpty())
             assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
 
-            store.initializeStandalone(community)
+            store.initializeStandalone("")
             settings.saveCustom(custom)
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
-            assertEquals(listOf(community, custom), usedIdentities)
+            assertEquals(listOf(custom), usedIdentities)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            settings.saveCustom(replacement)
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf(custom, replacement), usedIdentities)
             assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
         } finally {
             startup.close()
