@@ -67,7 +67,9 @@ internal class PdlOwnedSettings(
             check(!entered) { "Invalid PDL settings gate" }
             entered = true
             val storage = store()
-            result = operation(storage, storage.owned(), commit)
+            synchronized(storage) {
+                result = operation(storage, storage.owned(), commit)
+            }
         }
         check(entered) { "PDL settings unavailable" }
         return checkNotNull(result) { "PDL settings unavailable" }
