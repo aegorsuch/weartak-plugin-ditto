@@ -357,6 +357,79 @@ class PluginOnlyStartupTest {
     }
 
     @Test
+    fun `stopped runtime reservation excludes active runtime and retains ownership during update`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val updater = Executors.newFixedThreadPool(2)
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val requesting = CountDownLatch(1)
+        val starts = java.util.concurrent.atomic.AtomicInteger()
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admit { starts.incrementAndGet() }
+            engine()
+        }, executor)
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(50) { fail("Unbound runtime cannot be proven stopped") }
+            }
+            startup.initialize(123, "host", extras(Identity()), Control())
+            val update = updater.submit<String> {
+                startup.withProvenStoppedRuntime(1_000) {
+                    entered.countDown()
+                    check(finish.await(5, TimeUnit.SECONDS))
+                    "saved"
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val requested = updater.submit {
+                requesting.countDown()
+                startup.start()
+            }
+            assertTrue(requesting.await(5, TimeUnit.SECONDS))
+            assertEquals(0, starts.get())
+            finish.countDown()
+            assertEquals("saved", update.get(5, TimeUnit.SECONDS))
+            requested.get(5, TimeUnit.SECONDS)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(50) { fail("Active runtime cannot be proven stopped") }
+            }
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals("saved", startup.withProvenStoppedRuntime(1_000) { "saved" })
+        } finally {
+            finish.countDown()
+            startup.close()
+            updater.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `uncertain cleanup never permits stopped runtime reservation`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admit {}
+            engine(proven = false)
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(50) { fail("Uncertain runtime cannot be proven stopped") }
+            }
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun `community default and saved selections survive startup`() {
         val community = testPdl("community")
         val custom = testPdl("custom")
@@ -431,7 +504,9 @@ class PluginOnlyStartupTest {
             assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
 
             store.initializeStandalone(community)
-            val saved = settings.saveCustomWithRevision(custom)
+            val saved = startup.withProvenStoppedRuntime(1_000) {
+                settings.saveCustomWithRevision(custom)
+            }
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(listOf(community, custom), usedIdentities)
