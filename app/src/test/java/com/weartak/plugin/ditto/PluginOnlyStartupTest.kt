@@ -431,12 +431,12 @@ class PluginOnlyStartupTest {
             assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
 
             store.initializeStandalone(community)
-            settings.saveCustom(custom)
+            val saved = settings.saveCustomWithRevision(custom)
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(listOf(community, custom), usedIdentities)
             assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
-            assertNotNull(startup.activeIdentityRevision())
+            assertSame(saved.revision, startup.activeIdentityRevision())
             settings.selectCommunity()
             assertNull(startup.activeIdentityRevision())
         } finally {

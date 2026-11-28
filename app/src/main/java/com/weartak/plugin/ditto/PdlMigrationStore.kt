@@ -128,6 +128,9 @@ internal class PdlMigrationStore(
         identityRevision === revision
 
     @Synchronized
+    fun currentIdentityRevision(): PdlIdentityRevision = identityRevision
+
+    @Synchronized
     fun owned(): PdlOwnedState {
         val state = checkNotNull(read()) { "PDL migration unavailable" }
         check(state.pending == null) { "PDL migration pending" }
