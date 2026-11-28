@@ -73,6 +73,8 @@ internal class PluginOnlyRuntimeGate {
     private val monitor = java.lang.Object()
     private var owner: Any? = null
     private var uncertain = false
+    // A returned SDK close has no independent native-worker termination receipt.
+    private var nativeAdmissionAttempted = false
 
     fun acquire(requester: Any, timeoutMillis: Long): Boolean {
         require(timeoutMillis > 0)
@@ -102,6 +104,13 @@ internal class PluginOnlyRuntimeGate {
         if (provenStopped) owner = null else uncertain = true
         monitor.notifyAll()
     }
+
+    fun recordNativeAdmission(requester: Any) = synchronized(monitor) {
+        check(owner === requester) { "Runtime ownership unavailable" }
+        nativeAdmissionAttempted = true
+    }
+
+    fun hasNativeAdmission(): Boolean = synchronized(monitor) { nativeAdmissionAttempted }
 
     companion object {
         val PROCESS = PluginOnlyRuntimeGate()
@@ -188,7 +197,7 @@ internal class PluginOnlyStartup(
         try {
             return synchronized(lock) {
                 val selected = checkNotNull(connection) { "Plugin-only connection unavailable" }
-                check(!closed && trusted(selected.uid, selected.packageName) &&
+                check(!processGate.hasNativeAdmission() && !closed && trusted(selected.uid, selected.packageName) &&
                     selected.controlBinder.isBinderAlive && selected.transportBinder.isBinderAlive &&
                     selected.pointHostBinder.isBinderAlive &&
                     state == State.UNAVAILABLE && !startupRunning && !cleanupInProgress &&
@@ -312,6 +321,7 @@ internal class PluginOnlyStartup(
                         try {
                             synchronized(lock) {
                                 check(current(selected)) { "Plugin-only connection unavailable" }
+                                processGate.recordNativeAdmission(this)
                                 nativeAdmitted = true
                             }
                         } catch (error: Exception) {

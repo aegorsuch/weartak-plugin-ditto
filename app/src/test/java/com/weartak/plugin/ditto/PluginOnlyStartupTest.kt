@@ -364,10 +364,11 @@ class PluginOnlyStartupTest {
         val finish = CountDownLatch(1)
         val requesting = CountDownLatch(1)
         val starts = java.util.concurrent.atomic.AtomicInteger()
+        val gate = PluginOnlyRuntimeGate()
         val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
             admit { starts.incrementAndGet() }
             engine()
-        }, executor)
+        }, executor, processGate = gate)
         try {
             assertThrows(IllegalStateException::class.java) {
                 startup.withProvenStoppedRuntime(50) { fail("Unbound runtime cannot be proven stopped") }
@@ -397,7 +398,21 @@ class PluginOnlyStartupTest {
             }
             startup.stop()
             executor.submit {}.get(5, TimeUnit.SECONDS)
-            assertEquals("saved", startup.withProvenStoppedRuntime(1_000) { "saved" })
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(1_000) { fail("Native shutdown is not proven") }
+            }
+            val replacement = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, _, _ ->
+                fail("Replacement must not start")
+                engine()
+            }, processGate = gate)
+            try {
+                replacement.initialize(123, "host", extras(Identity()), Control())
+                assertThrows(IllegalStateException::class.java) {
+                    replacement.withProvenStoppedRuntime(1_000) { fail("Previous native shutdown is not proven") }
+                }
+            } finally {
+                replacement.close()
+            }
         } finally {
             finish.countDown()
             startup.close()
@@ -504,9 +519,7 @@ class PluginOnlyStartupTest {
             assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
 
             store.initializeStandalone(community)
-            val saved = startup.withProvenStoppedRuntime(1_000) {
-                settings.saveCustomWithRevision(custom)
-            }
+            val saved = settings.saveCustomWithRevision(custom)
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(listOf(community, custom), usedIdentities)
