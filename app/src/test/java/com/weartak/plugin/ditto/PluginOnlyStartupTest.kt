@@ -480,6 +480,41 @@ class PluginOnlyStartupTest {
     }
 
     @Test
+    fun `write during startup cannot confirm stale active identity`() {
+        val community = testPdl("community")
+        val store = PdlMigrationStore(Storage(), SecretKeySpec(ByteArray(32), "AES"))
+        store.initializeStandalone(community)
+        val settings = PdlOwnedSettings.local({ store }, { community })
+        val selection = PluginOnlyIdentitySelection(
+            community, { true }, store::selectedIdentitySnapshot, store::isCurrentIdentityRevision,
+        )
+        val executor = Executors.newSingleThreadExecutor()
+        val startup = pluginOnlyStartup(
+            selection::isConfigured, { _, _ -> true }, FakeRecoveryFence(),
+            { _, _, admit, _ ->
+                settings.saveCustom(testPdl("replacement"))
+                admit {}
+                engine()
+            },
+            executor,
+            communityIdentity = { checkNotNull(selection.selectedIdentity()) },
+            prepareStart = selection::refresh,
+            selectedRevision = selection::currentRevision,
+            isCurrentRevision = store::isCurrentIdentityRevision,
+        )
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertNull(startup.activeIdentityRevision())
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun `route status follows local lifecycle and fences replaced status binding`() {
         val startupExecutor = Executors.newSingleThreadExecutor()
         val routeExecutor = QueuedExecutor()
