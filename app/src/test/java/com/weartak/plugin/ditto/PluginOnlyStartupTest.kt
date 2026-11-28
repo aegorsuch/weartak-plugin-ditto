@@ -151,7 +151,9 @@ class PluginOnlyStartupTest {
         val registrations = mutableListOf<Pair<String?, IPointEndpointV1?>>()
         val registerResponses = mutableListOf<Int>()
         var registerResult = PointContractV1.REGISTERED
+        var beforeRegisterReturns: () -> Unit = {}
         override fun register(sessionId: String?, endpoint: IPointEndpointV1?): Int {
+            beforeRegisterReturns()
             registrations += sessionId to endpoint
             events?.add("point-register")
             return if (registerResponses.isEmpty()) registerResult else registerResponses.removeAt(0)
@@ -964,6 +966,38 @@ class PluginOnlyStartupTest {
             assertEquals(2, starts.get())
         } finally {
             startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `timed out point registration cannot prove local revocation`() {
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val host = PointHost().apply {
+            beforeRegisterReturns = {
+                entered.countDown()
+                check(finish.await(5, TimeUnit.SECONDS))
+                returned.countDown()
+            }
+        }
+        val session = PluginOnlyPointSession(host, "session", 123, { true }, { true }, 100)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val registration = executor.submit { session.register() }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertThrows(java.util.concurrent.ExecutionException::class.java) {
+                registration.get(5, TimeUnit.SECONDS)
+            }
+            assertFalse(session.revoke())
+            finish.countDown()
+            assertTrue(returned.await(5, TimeUnit.SECONDS))
+            assertFalse(session.revoke())
+        } finally {
+            finish.countDown()
+            session.close()
+            executor.shutdownNow()
             executor.awaitTermination(5, TimeUnit.SECONDS)
         }
     }

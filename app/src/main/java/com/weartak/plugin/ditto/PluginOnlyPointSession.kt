@@ -22,6 +22,7 @@ internal class PluginOnlyPointSession(
 ) : AutoCloseable {
     private val lock = Any()
     private var registrationAttempted = false
+    private var registrationUncertain = false
     private var registered = false
     private var closed = false
 
@@ -81,10 +82,10 @@ internal class PluginOnlyPointSession(
     }
 
     fun revoke(): Boolean = synchronized(lock) {
-        if (closed) return@synchronized true
+        if (closed) return@synchronized !registrationUncertain
         closed = true
         registered = false
-        true
+        !registrationUncertain
     }
 
     override fun close() {
@@ -94,7 +95,10 @@ internal class PluginOnlyPointSession(
     private fun registerRemote(endpoint: IPointEndpointV1?, callTimeoutMillis: Long): Int {
         val calls = BoundedSdkCalls(callTimeoutMillis)
         return try {
-            calls.invoke { host.register(sessionId, endpoint) }
+            registrationUncertain = true
+            calls.invoke { host.register(sessionId, endpoint) }.also {
+                registrationUncertain = false
+            }
         } finally {
             calls.shutdown()
         }
