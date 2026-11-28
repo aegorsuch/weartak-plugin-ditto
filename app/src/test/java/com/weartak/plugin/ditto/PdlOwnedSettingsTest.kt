@@ -128,6 +128,21 @@ class PdlOwnedSettingsTest {
     }
 
     @Test
+    fun `identity revision is invalidated on ambiguous storage write`() {
+        val storage = Storage()
+        val store = PdlMigrationStore(storage, SecretKeySpec(ByteArray(32), "AES"))
+        store.initializeStandalone(identity("community"))
+        val previous = store.selectedIdentitySnapshot()
+        assertTrue(store.isCurrentIdentityRevision(previous.revision))
+        assertFalse(previous.toString().contains(checkNotNull(previous.identity)))
+
+        storage.failAfterWrite = true
+        val settings = PdlOwnedSettings.local({ store }, { identity("community") }, { 1_000 })
+        assertThrows(IOException::class.java) { settings.saveCustom(identity("custom")) }
+        assertFalse(store.isCurrentIdentityRevision(previous.revision))
+    }
+
+    @Test
     fun `runtime bootstrap uses selected plugin-owned identity only after matching receipt`() {
         val community = identity("community")
         val storage = Storage()

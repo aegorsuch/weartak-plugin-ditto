@@ -42,21 +42,31 @@ internal interface PluginOnlyEngine : AutoCloseable {
 internal class PluginOnlyIdentitySelection(
     private val defaultIdentity: String,
     private val hasStoredSettings: () -> Boolean,
-    private val storedIdentity: () -> String?,
+    private val storedIdentity: () -> PdlIdentitySnapshot,
+    private val isCurrentRevision: (PdlIdentityRevision) -> Boolean,
 ) {
-    @Volatile private var selected: String? = null
+    @Volatile private var selected: PdlIdentitySnapshot? = null
 
     fun refresh() {
         selected = if (hasStoredSettings()) {
             storedIdentity()
         } else {
-            defaultIdentity.takeIf(String::isNotBlank)
+            null
         }
     }
 
-    fun isConfigured(): Boolean = !selected.isNullOrBlank()
+    fun isConfigured(): Boolean = !selectedIdentity().isNullOrBlank()
 
-    fun selectedIdentity(): String? = selected
+    fun selectedIdentity(): String? {
+        val snapshot = selected
+        return if (snapshot == null) defaultIdentity.takeIf(String::isNotBlank) else snapshot.identity
+    }
+
+    /** A current revision identifies only the saved selection, not an active runtime. */
+    fun currentRevision(): PdlIdentityRevision? {
+        val revision = selected?.revision ?: return null
+        return revision.takeIf(isCurrentRevision)
+    }
 }
 
 internal class PluginOnlyRuntimeGate {
@@ -110,6 +120,8 @@ internal class PluginOnlyStartup(
     private val communityIdentity: () -> String = { "" },
     private val prepareStart: () -> Unit = {},
     private val processGate: PluginOnlyRuntimeGate = PluginOnlyRuntimeGate.PROCESS,
+    private val selectedRevision: () -> PdlIdentityRevision? = { null },
+    private val isCurrentRevision: (PdlIdentityRevision) -> Boolean = { false },
 ) {
     internal enum class State { UNAVAILABLE, STARTING, STARTED, UNCERTAIN }
     private class ProcessGateUnavailable : IllegalStateException()
@@ -128,9 +140,11 @@ internal class PluginOnlyStartup(
     private var transport: PluginOnlyPliTransport? = null
     private var pointSession: PluginOnlyPointSession? = null
     private var stateListener: ((State) -> Unit)? = null
+    private var startedRevision: PdlIdentityRevision? = null
     private var state = State.UNAVAILABLE
         set(value) {
             if (field == value) return
+            if (value != State.STARTED) startedRevision = null
             field = value
             stateListener?.invoke(value)
         }
@@ -157,6 +171,16 @@ internal class PluginOnlyStartup(
     )
 
     internal fun state(): State = synchronized(lock) { state }
+    /** Process-local observation only; callers must separately fence their host session and operation. */
+    internal fun activeIdentityRevision(): PdlIdentityRevision? = synchronized(lock) {
+        val selected = connection ?: return@synchronized null
+        val revision = startedRevision ?: return@synchronized null
+        if (state != State.STARTED || engine == null || activeGeneration == null ||
+            !current(selected) || !trusted(selected.uid, selected.packageName) ||
+            !isCurrentRevision(revision)
+        ) null else revision
+    }
+
     internal fun setStateListener(listener: ((State) -> Unit)?) = synchronized(lock) {
         stateListener = listener
         listener?.invoke(state)
@@ -251,6 +275,7 @@ internal class PluginOnlyStartup(
                     }
                     if (!configured) return@execute
                     checkValid(selected)
+                    val identityRevision = selectedRevision()
                     val reads = BoundedSdkCalls(readTimeoutMillis)
                     val inputs = try {
                         reads.invoke { readInputs(selected) }
@@ -342,6 +367,7 @@ internal class PluginOnlyStartup(
                             if (current(selected) && activeGeneration === generation &&
                                 engine === started && pointSession === points
                             ) {
+                                startedRevision = identityRevision
                                 state = State.STARTED
                                 true
                             } else false
@@ -643,7 +669,8 @@ internal class PluginOnlyStartup(
                         verifyMissingState = BuildConfig.DITTO_COMMUNITY_IDENTITY.isNotBlank(),
                     )
                 },
-                { settings.selectedIdentity() },
+                { settings.selectedIdentitySnapshot() },
+                { settings.isCurrentIdentityRevision(it) },
             )
             return PluginOnlyStartup(
                 identitySelection::isConfigured,
@@ -758,6 +785,8 @@ internal class PluginOnlyStartup(
                     checkNotNull(identitySelection.selectedIdentity()) { "Selected PDL unavailable" }
                 },
                 prepareStart = identitySelection::refresh,
+                selectedRevision = identitySelection::currentRevision,
+                isCurrentRevision = { settings.isCurrentIdentityRevision(it) },
             )
         }
     }

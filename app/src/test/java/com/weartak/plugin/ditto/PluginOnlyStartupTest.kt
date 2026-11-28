@@ -221,9 +221,11 @@ class PluginOnlyStartupTest {
         communityIdentity: () -> String = ::testPdl,
         prepareStart: () -> Unit = {},
         processGate: PluginOnlyRuntimeGate = PluginOnlyRuntimeGate(),
+        selectedRevision: () -> PdlIdentityRevision? = { null },
+        isCurrentRevision: (PdlIdentityRevision) -> Boolean = { false },
     ) = PluginOnlyStartup(
         enabled, trusted, recovery, startEngine, executor, readTimeoutMillis, communityIdentity, prepareStart,
-        processGate,
+        processGate, selectedRevision, isCurrentRevision,
     )
 
     @Test
@@ -363,19 +365,25 @@ class PluginOnlyStartupTest {
         val selection = PluginOnlyIdentitySelection(
             community,
             { storage.read() != null },
-            { store.selectedIdentity() },
+            { store.selectedIdentitySnapshot() },
+            { store.isCurrentIdentityRevision(it) },
         )
 
         selection.refresh()
         assertEquals(community, selection.selectedIdentity())
+        assertNull(selection.currentRevision())
         store.initializeStandalone(community)
         selection.refresh()
         assertEquals(community, selection.selectedIdentity())
+        assertNotNull(selection.currentRevision())
 
         PdlOwnedSettings.local({ store }, { community }).saveCustom(custom)
+        assertNull(selection.currentRevision())
         selection.refresh()
         assertEquals(custom, selection.selectedIdentity())
+        assertNotNull(selection.currentRevision())
         PdlOwnedSettings.local({ store }, { community }).selectCommunity()
+        assertNull(selection.currentRevision())
         selection.refresh()
         assertEquals(community, selection.selectedIdentity())
     }
@@ -391,7 +399,8 @@ class PluginOnlyStartupTest {
         val selection = PluginOnlyIdentitySelection(
             community,
             { storage.read() != null },
-            { store.selectedIdentity() },
+            { store.selectedIdentitySnapshot() },
+            { store.isCurrentIdentityRevision(it) },
         )
         val usedIdentities = mutableListOf<String>()
         val startup = pluginOnlyStartup(
@@ -407,12 +416,15 @@ class PluginOnlyStartupTest {
                 checkNotNull(selection.selectedIdentity()).also(usedIdentities::add)
             },
             prepareStart = selection::refresh,
+            selectedRevision = selection::currentRevision,
+            isCurrentRevision = store::isCurrentIdentityRevision,
         )
         try {
             startup.initialize(123, "host", extras(Identity()), Control())
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(listOf(community), usedIdentities)
+            assertNull(startup.activeIdentityRevision())
 
             startup.stop()
             executor.submit {}.get(5, TimeUnit.SECONDS)
@@ -424,6 +436,9 @@ class PluginOnlyStartupTest {
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(listOf(community, custom), usedIdentities)
             assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertNotNull(startup.activeIdentityRevision())
+            settings.selectCommunity()
+            assertNull(startup.activeIdentityRevision())
         } finally {
             startup.close()
             executor.awaitTermination(5, TimeUnit.SECONDS)
