@@ -215,10 +215,8 @@ internal class PluginOnlyStartup(
             }
         }
         if (!shouldPrepare) return
-        prepareStart()
-
         val attempt = synchronized(lock) {
-            if (!enabled() || closed) return@synchronized null
+            if (closed) return@synchronized null
             val current = connection ?: return@synchronized null
             if (cleanupInProgress || startupRunning) {
                 startRequested = true
@@ -237,7 +235,21 @@ internal class PluginOnlyStartup(
             executor.execute {
                 var pending: PluginOnlyEngine? = null
                 var pendingTransport: PluginOnlyPliTransport? = null
+                var gateAcquired = false
                 try {
+                    checkConnection(selected)
+                    if (!processGate.acquire(this, readTimeoutMillis)) throw ProcessGateUnavailable()
+                    gateAcquired = true
+                    checkConnection(selected)
+                    prepareStart()
+                    val configured = synchronized(lock) {
+                        check(currentConnection(selected)) { "Plugin-only connection unavailable" }
+                        if (!enabled()) {
+                            state = State.UNAVAILABLE
+                            false
+                        } else true
+                    }
+                    if (!configured) return@execute
                     checkValid(selected)
                     val reads = BoundedSdkCalls(readTimeoutMillis)
                     val inputs = try {
@@ -374,6 +386,12 @@ internal class PluginOnlyStartup(
                             }
                         }
                     } finally {
+                        if (gateAcquired && synchronized(lock) {
+                                !nativeAdmitted && engine == null && !cleanupInProgress
+                            }
+                        ) {
+                            processGate.release(this, provenStopped = true)
+                        }
                         finishStartup()
                     }
                 }
@@ -432,9 +450,18 @@ internal class PluginOnlyStartup(
         }
     }
 
-    private fun current(selected: Connection): Boolean =
-        enabled() && !closed && accepting && connection === selected && selected.controlBinder.isBinderAlive &&
+    private fun checkConnection(selected: Connection) {
+        check(trusted(selected.uid, selected.packageName) && synchronized(lock) { currentConnection(selected) }) {
+            "Plugin-only connection unavailable"
+        }
+    }
+
+    private fun currentConnection(selected: Connection): Boolean =
+        !closed && accepting && connection === selected && selected.controlBinder.isBinderAlive &&
             selected.transportBinder.isBinderAlive && selected.pointHostBinder.isBinderAlive
+
+    private fun current(selected: Connection): Boolean =
+        enabled() && currentConnection(selected)
 
     /**
      * Mesh grants changed: let the running engine re-read them. Serialized behind any in-flight

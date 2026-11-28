@@ -233,13 +233,15 @@ class PluginOnlyStartupTest {
         )) {
             val identity = Identity()
             val control = Control()
+            val executor = Executors.newSingleThreadExecutor()
             val startup = pluginOnlyStartup({ enabled }, { _, _ -> trusted }, FakeRecoveryFence(), { _, _, _, _ ->
                 fail("Engine must remain inactive")
                 engine()
-            })
+            }, executor)
             try {
                 startup.initialize(123, "host", extras(identity, version), control)
                 startup.start()
+                executor.submit {}.get(5, TimeUnit.SECONDS)
                 assertEquals(0, identity.reads)
                 assertEquals(0, control.reads)
                 assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
@@ -255,6 +257,7 @@ class PluginOnlyStartupTest {
         val identity = Identity()
         val control = Control()
         val started = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
         val startup = pluginOnlyStartup(
             { configured },
             { uid, pkg -> uid == 123 && pkg == "host" },
@@ -263,10 +266,12 @@ class PluginOnlyStartupTest {
                 admit { started.countDown() }
                 engine()
             },
+            executor,
         )
         try {
             startup.initialize(123, "host", extras(identity), control)
             startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
             assertEquals(0, identity.reads)
             assertEquals(0, control.reads)
@@ -420,6 +425,40 @@ class PluginOnlyStartupTest {
             assertEquals(listOf(community, custom), usedIdentities)
             assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
         } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `identity snapshot waits for previous runtime ownership release`() {
+        val gate = PluginOnlyRuntimeGate()
+        val holder = Any()
+        assertTrue(gate.acquire(holder, 100))
+        val executor = Executors.newSingleThreadExecutor()
+        val snapshotStarted = CountDownLatch(1)
+        var stored = testPdl("old")
+        var snapshot = stored
+        val identities = mutableListOf<String>()
+        val startup = pluginOnlyStartup(
+            { true }, { _, _ -> true }, FakeRecoveryFence(),
+            { _, _, admit, _ -> admit {}; engine() },
+            executor,
+            communityIdentity = { snapshot.also(identities::add) },
+            prepareStart = { snapshotStarted.countDown(); snapshot = stored },
+            processGate = gate,
+        )
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            assertFalse(snapshotStarted.await(250, TimeUnit.MILLISECONDS))
+            stored = testPdl("new")
+            gate.release(holder, provenStopped = true)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf(stored), identities)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+        } finally {
+            gate.release(holder, provenStopped = true)
             startup.close()
             executor.awaitTermination(5, TimeUnit.SECONDS)
         }
