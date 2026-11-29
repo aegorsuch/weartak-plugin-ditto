@@ -12,8 +12,8 @@ cp "$ROOT/ci/plugin-sdk.json" "$WORK/project/ci/plugin-sdk.json"
 cat > "$WORK/expected-plugin-sdk.json" <<'EOF'
 {
   "repository": "https://git.tak.gov/weartak-plugins/weartak-plugin-sdk.git",
-  "commit": "6f295be6ba52fd4e4d67d1cc3813ca22608f087c",
-  "tree": "0a88e7016ba1bce9b2c35c4d6e446cbc615fa630",
+  "commit": "7d01155f51a2e00835406dd4ee3f68ef6cd49c22",
+  "tree": "a1b9a099700b00667d471a5e8a256b3fe242b294",
   "overlay": {
     "archive": "ci/plugin-sdk-transport/transport-v1-overlay.zip",
     "archive_sha256": "a51f54fbfc1c95a9583ac97daeec2f957fb42de87d27a9bbd823597184033ffd",
@@ -21,8 +21,8 @@ cat > "$WORK/expected-plugin-sdk.json" <<'EOF'
     "source_sha256": "a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6"
   },
   "release_sha256": {
-    "windows": "1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80",
-    "linux": "a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16"
+    "windows": null,
+    "linux": "a419d47bdd69dfde5e516d60e309ebd5857d4dd6578a608fe6e5939ac195090c"
   }
 }
 EOF
@@ -31,7 +31,7 @@ cmp "$WORK/plugin-sdk.normalized.json" "$WORK/expected-plugin-sdk.json"
 export FIXTURE_SDK="$SDK" TEST_WORK="$WORK"
 FIXTURE_SHA=$(sha256sum "$SDK" | awk '{print $1}')
 case "$FIXTURE_SHA" in
-    1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80|a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16) ;;
+    a419d47bdd69dfde5e516d60e309ebd5857d4dd6578a608fe6e5939ac195090c) ;;
     *) echo "Unexpected SDK test fixture hash" >&2; exit 1 ;;
 esac
 export FIXTURE_SHA
@@ -67,19 +67,19 @@ set -eu
 [ "${CI_JOB_TOKEN:-}" = synthetic-token ] || exit 1
 cmp ci/plugin-sdk.json "$TEST_WORK/project/ci/plugin-sdk.json"
 [ ! -f "$TEST_WORK/fail-builder" ] || exit 1
-dir=.gradle/sdk/6f295be6ba52-a818af15b332/build/outputs/aar
+dir=.gradle/sdk/7d01155f51a2-a818af15b332/build/outputs/aar
 mkdir -p "$dir"
 cp "$FIXTURE_SDK" "$dir/weartak-plugin-sdk-release.aar"
 if [ -f "$TEST_WORK/bad-sdk" ]; then printf x >> "$dir/weartak-plugin-sdk-release.aar"; fi
 EOF
 cat > "$WORK/bin/uname" <<'EOF'
 #!/bin/sh
-echo Linux
+echo "${FAKE_UNAME:-Linux}"
 EOF
 cat > "$WORK/bin/jq" <<'EOF'
 #!/bin/sh
 case "$2" in
-    .commit) echo 6f295be6ba52fd4e4d67d1cc3813ca22608f087c ;;
+    .commit) echo 7d01155f51a2e00835406dd4ee3f68ef6cd49c22 ;;
     .overlay.source_sha256) echo a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6 ;;
     .release_sha256.linux) echo "$FIXTURE_SHA" ;;
     *) exit 1 ;;
@@ -94,6 +94,10 @@ run_preparation() {
 run_preparation > "$WORK/output" 2> "$WORK/errors"
 cmp "$SDK" "$WORK/project/.gradle/verified-weartak-plugin-sdk-release.aar"
 if grep -q synthetic-token "$WORK/output" "$WORK/errors"; then exit 1; fi
+
+if FAKE_UNAME=MINGW64_NT run_preparation > "$WORK/output" 2> "$WORK/errors"; then exit 1; fi
+grep -q 'No verified combined plugin SDK artifact hash for Windows' "$WORK/errors"
+[ ! -e "$WORK/project/.gradle/verified-weartak-plugin-sdk-release.aar" ]
 
 for failure in fail-fetch bad-tree fail-builder bad-sdk; do
     touch "$WORK/$failure"

@@ -88,62 +88,11 @@ per variant; CI artifact paths and release signing checks are unchanged.
 
 ## Compilation
 
-The SDK AAR is not included. On Windows, the following obtains pinned core build
-inputs into a temporary directory and builds the combined SDK. It requires read access to
-[TAK.gov core](https://git.tak.gov/core/weartak-core/wearos-tak-civ),
-[TAK.gov SDK source](https://git.tak.gov/weartak-plugins/weartak-plugin-sdk), Git, Python 3,
-JDK 17, Gradle 8.14.5, Android SDK platforms 34 and 35, and `ANDROID_HOME` pointing to the Android SDK.
-Gradle and Maven dependencies may require network access. Configure Git credentials
-beforehand; do not put credentials in commands or this repository. Run from this
-plugin repository in PowerShell. Install Gradle separately and verify its distribution
-against the [published checksum](https://gradle.org/release-checksums/); the wrapper
-JAR is not included. The checked-in wrapper scripts require a locally generated wrapper
-JAR and are not used in the commands below.
-
-```powershell
-$ErrorActionPreference = 'Stop'
-function Invoke-CheckedGit {
-    & git @args
-    if ($LASTEXITCODE -ne 0) { throw 'Git command failed.' }
-}
-$root = Join-Path $env:TEMP ('wtd-sdk-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-if (Test-Path $root) { throw 'Temporary directory already exists.' }
-New-Item -ItemType Directory -Path $root | Out-Null
-$env:GIT_TERMINAL_PROMPT = '0'
-$commit = '86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3'
-Invoke-CheckedGit -C $root init --quiet
-Invoke-CheckedGit -C $root remote add origin 'https://git.tak.gov/core/weartak-core/wearos-tak-civ.git'
-Invoke-CheckedGit -C $root fetch --quiet --depth=1 origin $commit
-if ((& git -C $root rev-parse "$commit^{tree}") -ne 'b73301802e4031ffe5fcae7429775e77a295bb5b') {
-    throw 'Unexpected core tree.'
-}
-$objects = @(
-    'ci/build_plugin_sdk.py',
-    'ci/plugin-sdk.json',
-    'ci/plugin-sdk-transport/.gitattributes',
-    'ci/plugin-sdk-transport/overlay-source.sha256',
-    'ci/plugin-sdk-transport/transport-v1-overlay.zip'
-)
-foreach ($object in $objects) { Invoke-CheckedGit -C $root cat-file -e "${commit}:$object" }
-Invoke-CheckedGit -c core.autocrlf=false -C $root checkout $commit -- `
-    'ci\build_plugin_sdk.py' 'ci\plugin-sdk.json' 'ci\plugin-sdk-transport'
-Copy-Item 'ci\plugin-sdk.json' (Join-Path $root 'ci\plugin-sdk.json')
-Push-Location $root
-try {
-    python .\ci\build_plugin_sdk.py
-    if ($LASTEXITCODE -ne 0) { throw 'SDK build failed.' }
-} finally { Pop-Location }
-$aar = Join-Path $root '.gradle\sdk\6f295be6ba52-a818af15b332\build\outputs\aar\weartak-plugin-sdk-release.aar'
-if ((Get-FileHash $aar -Algorithm SHA256).Hash -ne '1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80') {
-    throw 'Unexpected SDK AAR hash.'
-}
-gradle :app:assembleDebug :app:testDebugUnitTest :app:assembleRelease :app:testReleaseUnitTest `
-    :app:verifyReleaseSigning `
-    --offline --no-daemon --max-workers=2 `
-    '-Pkotlin.compiler.execution.strategy=in-process' `
-    "-PweartakPluginSdkAar=$aar" --console=plain
-if ($LASTEXITCODE -ne 0) { throw 'Plugin build or tests failed.' }
-```
+The SDK AAR is not included. The current combined SDK is qualified on Linux only.
+Windows builds remain unavailable until the same SDK commit and overlay are
+independently qualified on Windows; an older Windows hash is not valid for this pin.
+Use [TAK.gov CI](https://git.tak.gov/weartak-plugins/weartak-plugin-ditto/-/pipelines)
+for verified builds.
 
 The canonical core release signer is pinned to SHA-256
 `1579b600cd84e619e76a91c2db6b031938c999bc2aad926b9a51ec2b166d348d`. In the
@@ -169,16 +118,13 @@ This lets the signer check inspect the permission owner when it also advertises 
 service action, without requesting `QUERY_ALL_PACKAGES`.
 
 The [core builder](https://git.tak.gov/core/weartak-core/wearos-tak-civ/-/blob/86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3/ci/build_plugin_sdk.py)
-uses this repository's SDK pin, commit `6f295be6ba52fd4e4d67d1cc3813ca22608f087c`, tree
-`0a88e7016ba1bce9b2c35c4d6e446cbc615fa630`, overlay archive SHA-256
+uses this repository's SDK pin, commit `7d01155f51a2e00835406dd4ee3f68ef6cd49c22`, tree
+`a1b9a099700b00667d471a5e8a256b3fe242b294`, overlay archive SHA-256
 `a51f54fbfc1c95a9583ac97daeec2f957fb42de87d27a9bbd823597184033ffd`, overlay
 inventory SHA-256 `a818af15b3328b817b972e2fe81d9585cb54e9a952a0ec8e13936ee5987ee6a6`,
-and the resulting AAR. The plugin also accepts the independently pinned Linux AAR
-hash `a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16`.
-Both platform hashes were verified in [TAK.gov CI](https://git.tak.gov/weartak-plugins/weartak-plugin-sdk/-/pipelines/1878737).
-Use a short temporary path if Windows
-AIDL exceeds path limits. The offline plugin command requires cached dependencies;
-Robolectric may separately require its Android test runtime cache or network access.
+and the resulting Linux AAR hash
+`a419d47bdd69dfde5e516d60e309ebd5857d4dd6578a608fe6e5939ac195090c`,
+verified in [TAK.gov CI](https://git.tak.gov/weartak-plugins/weartak-plugin-ditto/-/jobs/8051301).
 Do not commit the AAR, vendor binaries, credentials, signing keys, Ditto identity, or PDL.
 
 TAK.gov CI runs a debug build and debug/release unit tests on branch,

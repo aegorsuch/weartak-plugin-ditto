@@ -47,7 +47,9 @@ if ($LASTEXITCODE -eq 0) { java -cp .gradle\version-tests WearVersionTest }
 `86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3`, verifies its tree, and builds
 the combined SDK using this repository's `plugin-sdk.json` pin. The core builder
 verifies the SDK source tree, overlay and platform AAR hash. On Linux it normalizes
-supported ZIP file modes before enforcing the full SDK hash. The core builder
+supported ZIP file modes before enforcing the full SDK hash. The current pin is
+qualified on Linux only; Windows preparation and Gradle builds fail until a Windows
+hash for this exact SDK and overlay is independently qualified. The core builder
 restricts the job token to the SDK fetch and clears it before SDK checkout and
 Gradle; this wrapper also keeps it out of core checkout. Failed preparation removes
 the output and temporary inputs. The separate host-services AAR must not be added:

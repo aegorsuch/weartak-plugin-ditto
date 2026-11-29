@@ -11,6 +11,17 @@ CORE_REPOSITORY="https://git.tak.gov/core/weartak-core/wearos-tak-civ.git"
 mkdir -p "$PROJECT_ROOT/.gradle"
 SDK_AAR="$PROJECT_ROOT/.gradle/verified-weartak-plugin-sdk-release.aar"
 rm -f "$SDK_AAR"
+case "$(uname -s)" in
+    Linux*) SDK_PLATFORM="linux" ;;
+    MINGW*|MSYS*|CYGWIN*)
+        echo "No verified combined plugin SDK artifact hash for Windows" >&2
+        exit 1
+        ;;
+    *)
+        echo "Unsupported plugin SDK build platform" >&2
+        exit 1
+        ;;
+esac
 if [ -z "${CI_JOB_TOKEN:-}" ]; then
     echo "GitLab CI_JOB_TOKEN is required for the pinned SDK" >&2
     exit 1
@@ -79,20 +90,7 @@ git -C "$CORE_ROOT" -c core.hooksPath=/dev/null -c core.autocrlf=false \
     checkout "$CORE_BUILDER_COMMIT" -- $INPUTS
 cp "$PROJECT_ROOT/ci/plugin-sdk.json" "$CORE_ROOT/ci/plugin-sdk.json"
 
-case "$(uname -s)" in
-    Linux*)
-        SDK_PLATFORM="linux"
-        (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" sh ci/build_plugin_sdk.sh) >&2
-        ;;
-    MINGW*|MSYS*|CYGWIN*)
-        SDK_PLATFORM="windows"
-        (cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" python ci/build_plugin_sdk.py) >&2
-        ;;
-    *)
-        echo "Unsupported plugin SDK build platform" >&2
-        exit 1
-        ;;
-esac
+(cd "$CORE_ROOT" && CI_JOB_TOKEN="$job_token" sh ci/build_plugin_sdk.sh) >&2
 unset job_token
 
 PIN="$CORE_ROOT/ci/plugin-sdk.json"
