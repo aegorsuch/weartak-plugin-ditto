@@ -881,6 +881,42 @@ class DittoPluginServiceTest {
     }
 
     @Test
+    fun `host snapshots are fenced by lifecycle and permission changes`() {
+        installCaller(hostPackage, hostUid)
+        ShadowBinder.setCallingUid(hostUid)
+        val registry = PluginBindingRegistry()
+        val binder = binderWithExecutor(QueuedExecutor())
+        try {
+            assertTrue(binder.registerBinding(registry))
+            assertNull(registry.hostSnapshot(hostUid))
+            binder.initializePluginV2(init(), null, null)
+            assertNull(registry.hostSnapshot(otherUid))
+            val initialized = checkNotNull(registry.hostSnapshot(hostUid))
+            assertFalse(initialized.runtimeRequested)
+            assertTrue(registry.isCurrent(initialized))
+
+            binder.startPlugin()
+            assertFalse(registry.isCurrent(initialized))
+            val started = checkNotNull(registry.hostSnapshot(hostUid))
+            assertTrue(started.runtimeRequested)
+            binder.stopPlugin()
+            assertFalse(registry.isCurrent(started))
+            val stopped = checkNotNull(registry.hostSnapshot(hostUid))
+            assertFalse(stopped.runtimeRequested)
+            installCaller(hostPackage, hostUid, granted = false)
+            assertFalse(registry.isCurrent(stopped))
+            assertNull(registry.hostSnapshot(hostUid))
+            installCaller(hostPackage, hostUid)
+            assertFalse(registry.isCurrent(stopped))
+            binder.shutdownPlugin()
+            assertFalse(registry.isCurrent(stopped))
+            assertNull(registry.hostSnapshot(hostUid))
+        } finally {
+            binder.close()
+        }
+    }
+
+    @Test
     fun `registry fences binding replacement until close finishes`() {
         val registry = PluginBindingRegistry()
         val first = binderWithExecutor(QueuedExecutor())

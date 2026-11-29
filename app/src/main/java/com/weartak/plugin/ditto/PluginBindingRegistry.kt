@@ -7,6 +7,13 @@ import java.util.concurrent.atomic.AtomicReference
  * Tracks the live plugin binding, not native runtime shutdown. Absence is always unknown.
  */
 internal class PluginBindingRegistry {
+    internal class HostSnapshot(
+        internal val binding: DittoPluginBinder,
+        internal val generation: Any,
+        internal val uid: Int,
+        val runtimeRequested: Boolean,
+    )
+
     private val current = AtomicReference<DittoPluginBinder?>(null)
 
     fun register(binding: DittoPluginBinder): Boolean = current.compareAndSet(null, binding)
@@ -22,6 +29,12 @@ internal class PluginBindingRegistry {
         val binding = current.get() ?: return null
         return binding.withRegisteredBinding(this, action)
     }
+
+    fun hostSnapshot(uid: Int): HostSnapshot? =
+        withCurrentBinding { it.hostSnapshot(uid) }
+
+    fun isCurrent(snapshot: HostSnapshot): Boolean =
+        withCurrentBinding { it.isCurrentHostSnapshot(snapshot) } == true
 
     companion object {
         val process = PluginBindingRegistry()
