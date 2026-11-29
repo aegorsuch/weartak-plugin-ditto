@@ -8,6 +8,7 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
     private var importing = false
     private var poisoned = false
     private var nativeClaimed = false
+    private var storageNamespace: String? = null
     private var revision = 0L
     private val inboxes = mutableListOf<PointOperationInbox>()
     private val uncertainDirect = mutableSetOf<String>()
@@ -153,6 +154,21 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
             check(!poisoned && !importing) { "Point storage unavailable" }
             nativeClaimed = true
         }
+    }
+
+    fun claimStorageNamespace(namespace: String) = synchronized(lock) {
+        require(namespace.matches(Regex("[0-9a-f]{64}"))) { "Invalid point storage namespace" }
+        check(!poisoned && !importing) { "Point storage unavailable" }
+        if (storageNamespace == null) {
+            check(!nativeClaimed && inboxes.isEmpty()) { "Point storage ownership unavailable" }
+            storageNamespace = namespace
+        } else {
+            check(storageNamespace == namespace) { "Point storage identity changed; restart required" }
+        }
+    }
+
+    fun checkStorageNamespace(namespace: String?) = synchronized(lock) {
+        check(storageNamespace == namespace) { "Point storage ownership unavailable" }
     }
 
     fun <T> runtime(block: (Long) -> T): T {

@@ -6,7 +6,6 @@ import com.weartak.plugin.ditto.document.PointAccessGate
 import live.ditto.Ditto
 import live.ditto.DittoDependencies
 import live.ditto.DittoIdentity
-import live.ditto.android.DefaultAndroidDittoDependencies
 import live.ditto.android.AndroidDittoDependencies
 import java.io.File
 import java.math.BigInteger
@@ -53,6 +52,13 @@ internal class DittoSharedKeyProvisioning(
                 bytes.fill(0)
             }
         }
+        val site = siteId?.toByteArray()
+        try {
+            mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(site?.size ?: -1).array())
+            if (site != null) mac.update(site)
+        } finally {
+            site?.fill(0)
+        }
         return mac.doFinal().joinToString("") { "%02x".format(it) }
     }
 
@@ -64,8 +70,6 @@ internal class ScopedAndroidDittoDependencies(
     private val context: Context,
     private val directory: File,
 ) : AndroidDittoDependencies {
-    private val defaults = DefaultAndroidDittoDependencies(context)
-
     override fun context(): Context = context
 
     override fun persistenceDirectory(): String = directory.absolutePath
@@ -76,7 +80,7 @@ internal class ScopedAndroidDittoDependencies(
         check(target == root || target.path.startsWith(root.path + File.separator)) {
             "Ditto persistence directory unavailable"
         }
-        defaults.ensureDirectoryExists(path)
+        check(target.isDirectory || target.mkdirs()) { "Ditto persistence directory unavailable" }
     }
 }
 
@@ -104,16 +108,24 @@ internal fun <T> configureDittoInstance(
 internal class DittoSdkRuntimeFactory(
     context: Context,
     private val provisioning: DittoSharedKeyProvisioning,
-    private val storage: DittoIdentityStorage? = null,
+    private val storageFactory: (Context, DittoSharedKeyProvisioning) -> DittoIdentityStorage =
+        { app, identity -> DittoIdentityStorage.forApp(app).forIdentity(identity) },
 ) : DittoRuntimeInstanceFactory {
     private val applicationContext = context.applicationContext ?: context
+    internal val storage: DittoIdentityStorage by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        storageFactory(applicationContext, provisioning)
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun dependencies(): AndroidDittoDependencies =
+        ScopedAndroidDittoDependencies(applicationContext, storage.sdkDirectory)
 
     @Suppress("DEPRECATION")
     override fun create(): DittoSdkRuntimeHandle {
-        PointAccessGate.process.claimNative()
         provisioning.requireValidAt(System.currentTimeMillis())
-        val dependencies = storage?.let { ScopedAndroidDittoDependencies(applicationContext, it.sdkDirectory) }
-            ?: DefaultAndroidDittoDependencies(applicationContext)
+        PointAccessGate.process.claimStorageNamespace(storage.name)
+        PointAccessGate.process.claimNative()
+        val dependencies = dependencies()
         val identity = provisioning.createIdentity(dependencies)
         val ditto = configureDittoInstance(
             create = { Ditto(dependencies, identity) },

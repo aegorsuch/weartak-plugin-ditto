@@ -2,6 +2,7 @@
 package com.weartak.plugin.ditto.lifecycle
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.weartak.plugin.ditto.syncDirectory
@@ -18,6 +19,11 @@ internal class DittoIdentityStorage private constructor(
     internal val name: String,
 ) {
     override fun toString(): String = "DittoIdentityStorage(redacted)"
+
+    fun preferences(context: Context, purpose: String): SharedPreferences {
+        require(purpose.matches(Regex("[a-z0-9-]+"))) { "Invalid identity storage purpose" }
+        return context.getSharedPreferences("ditto-$name-$purpose", Context.MODE_PRIVATE)
+    }
 
     internal class Factory(
         private val root: File,

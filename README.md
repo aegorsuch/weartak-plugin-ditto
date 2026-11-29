@@ -171,6 +171,12 @@ The SDK-backed factory requires explicit SharedKey provisioning and uses the pub
 identity-based constructor in Ditto `4.14.7`. Exact parity with core's database and
 connect settings remains unverified. The PDL is a protected build input; never log or
 commit it. The plugin does not read identity or history from the host.
+SDK persistence, point records and receipts, replay, and chat retention use a
+device-keyed namespace for the app ID, shared key, and optional site ID. A changed
+shared key uses separate storage. Unowned legacy data remains untouched and is not
+imported into a namespace. A different identity cannot start in the same process
+after native admission; a process restart is required, and uncertain shutdown
+remains fenced. The Companion PDL apply endpoint is not yet implemented.
 
 An unwired power policy mirrors core's off-wrist, low-battery, sleep and power-save
 suppression, charging and alert overrides, and 60-second alert grace. Its inputs are
