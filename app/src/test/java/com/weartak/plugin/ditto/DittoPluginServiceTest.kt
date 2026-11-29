@@ -377,7 +377,6 @@ class DittoPluginServiceTest {
         binder.startPlugin()
         assertEquals(PluginLifecycleState.READY, binder.getStatus().state)
         assertEquals(DittoPluginBinder.UNAVAILABLE, binder.getStatus().message)
-        binder.close()
         binder.shutdownPlugin()
         binder.initializePluginV2(init(), null, null)
         assertEquals(PluginLifecycleState.SHUTDOWN, binder.getStatus().state)
@@ -528,6 +527,7 @@ class DittoPluginServiceTest {
             binder.startPlugin()
             assertEquals(PluginLifecycleState.READY, binder.getStatus().state)
             assertEquals(DittoPluginBinder.UNAVAILABLE, binder.getStatus().message)
+            binder.close()
         }
     }
 
