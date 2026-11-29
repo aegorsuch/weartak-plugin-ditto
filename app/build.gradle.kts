@@ -6,6 +6,7 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.util.Base64
+import java.util.Locale
 import org.gradle.BuildAdapter
 import org.gradle.BuildResult
 import com.weartak.version.WearVersion
@@ -71,7 +72,7 @@ if (communityPdl.isNotEmpty() &&
     throw GradleException("DITTO_COMMUNITY_IDENTITY has invalid encoding.")
 }
 
-if (!System.getProperty("os.name").lowercase(java.util.Locale.ROOT).startsWith("linux")) {
+if (!System.getProperty("os.name").lowercase(Locale.ROOT).startsWith("linux")) {
     throw GradleException("WearTAK SDK is qualified for Linux only; Windows builds require a verified SDK hash.")
 }
 val sdkPath = providers.gradleProperty("weartakPluginSdkAar").orNull
