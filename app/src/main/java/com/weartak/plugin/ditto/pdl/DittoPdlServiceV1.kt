@@ -64,7 +64,12 @@ internal class DittoPdlControl(
     private val callerUid: () -> Int,
     private val trusted: (Int) -> Boolean,
 ) : IDittoPdlControlV1.Stub() {
-    private class Session(val uid: Int, val token: IBinder, val death: IBinder.DeathRecipient)
+    private class Session(
+        val uid: Int,
+        val token: IBinder,
+        val generation: Any,
+        val death: IBinder.DeathRecipient,
+    )
 
     private val lock = Any()
     private var session: Session? = null
@@ -84,9 +89,10 @@ internal class DittoPdlControl(
                 DittoPdlSessionResultV1.BUSY
             }
         }
+        val generation = Any()
         val death = IBinder.DeathRecipient {
             synchronized(lock) {
-                session?.takeIf { it.token === token }?.let(::remove)
+                session?.takeIf { it.generation === generation }?.let(::remove)
             }
         }
         try {
@@ -98,7 +104,7 @@ internal class DittoPdlControl(
             unlink(token, death)
             return@synchronized DittoPdlSessionResultV1.UNAVAILABLE
         }
-        session = Session(uid, token, death)
+        session = Session(uid, token, generation, death)
         DittoPdlSessionResultV1.OK
     }
 

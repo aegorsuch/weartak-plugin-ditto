@@ -37,6 +37,7 @@ class DittoPdlControlTest {
             alive = false
             recipient?.binderDied()
         }
+        fun deathCallback() = checkNotNull(recipient)
     }
 
     @Test
@@ -91,6 +92,19 @@ class DittoPdlControlTest {
         assertEquals(DittoPdlApplyResultV1.INACTIVE_SESSION, control.applyCustomPdl(first, "op-1", "identity"))
         assertEquals(DittoPdlSessionResultV1.OK, control.openSession(second))
         assertEquals(DittoPdlContractV1.VERSION, control.getVersion(second))
+        control.close()
+    }
+
+    @Test
+    fun `delayed old death callback cannot revoke replacement session`() {
+        val control = DittoPdlControl({ 123 }, { it == 123 })
+        val token = Token()
+        assertEquals(DittoPdlSessionResultV1.OK, control.openSession(token))
+        val oldDeath = token.deathCallback()
+        assertEquals(DittoPdlSessionResultV1.OK, control.closeSession(token))
+        assertEquals(DittoPdlSessionResultV1.OK, control.openSession(token))
+        oldDeath.binderDied()
+        assertEquals(DittoPdlContractV1.VERSION, control.getVersion(token))
         control.close()
     }
 }
