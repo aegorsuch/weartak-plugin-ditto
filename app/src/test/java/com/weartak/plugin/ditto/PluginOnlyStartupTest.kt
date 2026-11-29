@@ -359,6 +359,145 @@ class PluginOnlyStartupTest {
     }
 
     @Test
+    fun `retired generation cannot admit sdk work after same host restarts`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val admissions = mutableListOf<((() -> Unit) -> Unit)>()
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admissions.add(admit)
+            admit {}
+            engine()
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertEquals(2, admissions.size)
+
+            var effects = 0
+            assertThrows(IllegalStateException::class.java) {
+                admissions[0] { effects++ }
+            }
+            admissions[1] { effects++ }
+            assertEquals(1, effects)
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `stale release cannot retire replacement and uncertain retirement stays poisoned`() {
+        val gate = PluginOnlyRuntimeGate()
+        val first = Any()
+        val second = Any()
+        assertTrue(gate.acquire(first, 50))
+        gate.release(first, provenStopped = true)
+        assertTrue(gate.acquire(second, 50))
+        gate.release(first, provenStopped = true)
+        assertFalse(gate.acquire(Any(), 50))
+        gate.recordNativeAdmission(second)
+        gate.release(second, provenStopped = false)
+        assertThrows(IllegalStateException::class.java) { gate.recordNativeAdmission(second) }
+        gate.release(second, provenStopped = true)
+        assertFalse(gate.acquire(Any(), 50))
+    }
+
+    @Test
+    fun `shutdown drains admitted sdk work before engine close`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val worker = Executors.newSingleThreadExecutor()
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        lateinit var admit: (() -> Unit) -> Unit
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, guard, _ ->
+            admit = guard
+            guard {}
+            engine { closed.countDown() }
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            val work = worker.submit {
+                admit {
+                    entered.countDown()
+                    check(finish.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            startup.stop()
+            assertFalse(closed.await(100, TimeUnit.MILLISECONDS))
+            assertThrows(IllegalStateException::class.java) { admit {} }
+            finish.countDown()
+            work.get(5, TimeUnit.SECONDS)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(0, closed.count)
+            assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
+        } finally {
+            finish.countDown()
+            startup.close()
+            worker.shutdownNow()
+            worker.awaitTermination(5, TimeUnit.SECONDS)
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `undrained sdk work poisons runtime and skips engine close`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val worker = Executors.newSingleThreadExecutor()
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val closes = java.util.concurrent.atomic.AtomicInteger()
+        val fences = java.util.concurrent.atomic.AtomicInteger()
+        lateinit var admit: (() -> Unit) -> Unit
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, guard, _ ->
+            admit = guard
+            guard {}
+            object : PluginOnlyEngine {
+                override fun publish(xml: String, valid: () -> Boolean) = Unit
+                override fun close() { closes.incrementAndGet() }
+                override fun shutdownProven() = true
+                override fun fenceUncertain() { fences.incrementAndGet() }
+            }
+        }, executor, readTimeoutMillis = 1_000)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            val work = worker.submit {
+                admit {
+                    entered.countDown()
+                    check(finish.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            assertEquals(0, closes.get())
+            assertEquals(1, fences.get())
+            finish.countDown()
+            work.get(5, TimeUnit.SECONDS)
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+        } finally {
+            finish.countDown()
+            startup.close()
+            worker.shutdownNow()
+            worker.awaitTermination(5, TimeUnit.SECONDS)
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun `stopped runtime reservation excludes active runtime and retains ownership during update`() {
         val executor = Executors.newSingleThreadExecutor()
         val updater = Executors.newFixedThreadPool(2)

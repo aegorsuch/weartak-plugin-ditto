@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.RemoteException
 import android.util.Log
+import com.weartak.plugin.ditto.document.PointAccessGate
 import com.weartak.plugin.ditto.group.PrivateGroups
 import com.weartak.plugin.ditto.lifecycle.DittoBleSession
 import com.weartak.plugin.ditto.lifecycle.DittoCommunityProvisioning
@@ -23,6 +24,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal interface PluginOnlyEngine : AutoCloseable {
     fun publish(xml: String, valid: () -> Boolean)
@@ -36,6 +38,7 @@ internal interface PluginOnlyEngine : AutoCloseable {
         failed: () -> Unit,
     ) = Unit
     fun shutdownProven(): Boolean = false
+    fun fenceUncertain() = Unit
     fun refreshPermissions() = Unit
 }
 
@@ -101,12 +104,13 @@ internal class PluginOnlyRuntimeGate {
 
     fun release(requester: Any, provenStopped: Boolean) = synchronized(monitor) {
         if (owner !== requester) return@synchronized
-        if (provenStopped) owner = null else uncertain = true
+        if (!provenStopped) uncertain = true
+        else if (!uncertain) owner = null
         monitor.notifyAll()
     }
 
     fun recordNativeAdmission(requester: Any) = synchronized(monitor) {
-        check(owner === requester) { "Runtime ownership unavailable" }
+        check(owner === requester && !uncertain) { "Runtime ownership unavailable" }
         nativeAdmissionAttempted = true
     }
 
@@ -170,13 +174,16 @@ internal class PluginOnlyStartup(
         val death: IBinder.DeathRecipient,
     )
 
-    private class Generation
+    private class Generation {
+        val retirement = LocalRetirementBarrier()
+    }
 
     private data class Cleanup(
         val engine: PluginOnlyEngine?,
         val transport: PluginOnlyPliTransport?,
         val points: PluginOnlyPointSession?,
         val remoteTransportActive: Boolean,
+        val generation: Generation?,
     )
 
     internal fun state(): State = synchronized(lock) { state }
@@ -292,7 +299,7 @@ internal class PluginOnlyStartup(
                 var gateAcquired = false
                 try {
                     checkConnection(selected)
-                    if (!processGate.acquire(this, readTimeoutMillis)) throw ProcessGateUnavailable()
+                    if (!processGate.acquire(generation, readTimeoutMillis)) throw ProcessGateUnavailable()
                     gateAcquired = true
                     checkConnection(selected)
                     prepareStart()
@@ -315,22 +322,21 @@ internal class PluginOnlyStartup(
                     checkValid(selected)
                     val admit: (() -> Unit) -> Unit = { operation ->
                         check(trusted(selected.uid, selected.packageName)) { "Plugin-only host no longer trusted" }
-                        if (!processGate.acquire(this, readTimeoutMillis)) {
-                            throw ProcessGateUnavailable()
+                        val admission = synchronized(lock) {
+                            check(current(selected) && activeGeneration === generation) {
+                                "Plugin-only generation unavailable"
+                            }
+                            processGate.recordNativeAdmission(generation)
+                            nativeAdmitted = true
+                            checkNotNull(generation.retirement.enter(LocalRetirementBarrier.Kind.CALL)) {
+                                "Plugin-only generation retired"
+                            }
                         }
                         try {
-                            synchronized(lock) {
-                                check(current(selected)) { "Plugin-only connection unavailable" }
-                                processGate.recordNativeAdmission(this)
-                                nativeAdmitted = true
-                            }
-                        } catch (error: Exception) {
-                            if (!synchronized(lock) { nativeAdmitted }) {
-                                processGate.release(this, provenStopped = true)
-                            }
-                            throw error
+                            operation()
+                        } finally {
+                            admission.close()
                         }
-                        operation()
                     }
                     val started = startEngine(inputs.first, inputs.second, admit) {
                         invalidate(selected.death, generation)
@@ -350,7 +356,7 @@ internal class PluginOnlyStartup(
                     pending = null
                     if (!accepted) {
                         synchronized(lock) { cleanupInProgress = true }
-                        closeEngine(started, null)
+                        closeEngine(started, null, generation)
                     }
                     if (accepted) {
                         val pli = PluginOnlyPliTransport(
@@ -414,7 +420,7 @@ internal class PluginOnlyStartup(
                     try {
                         if (pending != null) {
                             synchronized(lock) { cleanupInProgress = true }
-                            closeEngine(checkNotNull(pending), null)
+                            closeEngine(checkNotNull(pending), null, generation)
                         }
                     } catch (closeError: Exception) {
                         if (closeError is InterruptedException) Thread.currentThread().interrupt()
@@ -424,7 +430,7 @@ internal class PluginOnlyStartup(
                         nativeAdmitted && engine == null && !cleanupInProgress
                     }
                     if (nativeAdmissionWithoutEngine) {
-                        processGate.release(this, provenStopped = false)
+                        processGate.release(generation, provenStopped = false)
                     }
                     synchronized(lock) {
                         state = if (nativeAdmitted || processGateUnavailable) {
@@ -447,7 +453,7 @@ internal class PluginOnlyStartup(
                                 !nativeAdmitted && engine == null && !cleanupInProgress
                             }
                         ) {
-                            processGate.release(this, provenStopped = true)
+                            processGate.release(generation, provenStopped = true)
                         }
                         finishStartup()
                     }
@@ -558,6 +564,8 @@ internal class PluginOnlyStartup(
             val previous = connection
             if (recipient != null && previous?.death !== recipient) return
             if (expectedGeneration != null && activeGeneration !== expectedGeneration) return
+            val generation = activeGeneration
+            generation?.retirement?.closeAdmission()
             connection = null
             accepting = false
             startRequested = false
@@ -577,6 +585,7 @@ internal class PluginOnlyStartup(
             Cleanup(
                 result.first, result.second, result.third,
                 remoteTransportActive = previous?.transportBinder?.isBinderAlive == true,
+                generation = generation,
             )
         }
         val revoked = cleanup.points?.revoke() ?: true
@@ -587,13 +596,15 @@ internal class PluginOnlyStartup(
                     closeEngine(
                         cleanup.engine,
                         cleanup.transport,
+                        checkNotNull(cleanup.generation),
                         revoked,
                         cleanup.remoteTransportActive,
                     )
                 }
             } catch (_: RejectedExecutionException) {
                 synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
-                processGate.release(this, provenStopped = false)
+                cleanup.engine.fenceUncertain()
+                cleanup.generation?.let { processGate.release(it, provenStopped = false) }
                 Log.w(TAG, "Plugin-only cleanup could not be scheduled")
             }
         }
@@ -602,22 +613,30 @@ internal class PluginOnlyStartup(
     private fun closeEngine(
         stopped: PluginOnlyEngine,
         pli: PluginOnlyPliTransport?,
+        generation: Generation,
         pointRevoked: Boolean = true,
         remoteTransportActive: Boolean = false,
     ) {
         var proven = false
+        generation.retirement.closeAdmission()
         try {
             val drained = if (remoteTransportActive) {
                 pli?.awaitSessionClosed(readTimeoutMillis) ?: true
             } else {
                 pli?.awaitLocalDrain(readTimeoutMillis) ?: true
             }
-            stopped.close()
-            proven = pointRevoked && drained && stopped.shutdownProven()
+            val callsDrained = generation.retirement.awaitOutboundDrain(readTimeoutMillis)
+            if (callsDrained) {
+                stopped.close()
+                proven = pointRevoked && drained && stopped.shutdownProven()
+            } else {
+                generation.retirement.markUncertain()
+            }
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             Log.w(TAG, "Plugin-only local shutdown failed")
         }
+        if (!proven) stopped.fenceUncertain()
         val restart = synchronized(lock) {
             cleanupInProgress = false
             if (proven) {
@@ -630,7 +649,7 @@ internal class PluginOnlyStartup(
             }
             startRequested && proven && !startupRunning && !closed && connection != null
         }
-        processGate.release(this, proven)
+        processGate.release(generation, proven)
         if (restart) start()
     }
 
@@ -638,6 +657,8 @@ internal class PluginOnlyStartup(
         val cleanup = synchronized(lock) {
             accepting = false
             startRequested = false
+            val generation = activeGeneration
+            generation?.retirement?.closeAdmission()
             activeGeneration = null
             if (nativeAdmitted) state = State.UNCERTAIN else state = State.UNAVAILABLE
             val result = Triple(engine, transport, pointSession)
@@ -647,7 +668,7 @@ internal class PluginOnlyStartup(
             pointSession = null
             if (result.first != null) cleanupInProgress = true
             else if (!startupRunning && !nativeAdmitted && !cleanupInProgress) attempted = false
-            Cleanup(result.first, result.second, result.third, remoteTransportActive)
+            Cleanup(result.first, result.second, result.third, remoteTransportActive, generation)
         }
         val revoked = cleanup.points?.revoke() ?: true
         cleanup.transport?.close()
@@ -655,12 +676,14 @@ internal class PluginOnlyStartup(
             try {
                 executor.execute {
                     closeEngine(
-                        cleanup.engine, cleanup.transport, revoked, cleanup.remoteTransportActive,
+                        cleanup.engine, cleanup.transport, checkNotNull(cleanup.generation),
+                        revoked, cleanup.remoteTransportActive,
                     )
                 }
             } catch (_: RejectedExecutionException) {
                 synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
-                processGate.release(this, provenStopped = false)
+                cleanup.engine.fenceUncertain()
+                cleanup.generation?.let { processGate.release(it, provenStopped = false) }
                 Log.w(TAG, "Plugin-only local shutdown could not be scheduled")
             }
         }
@@ -709,9 +732,11 @@ internal class PluginOnlyStartup(
                 val calls = BoundedSdkCalls(5_000)
                 var engine: DittoPluginEngine? = null
                 var monitor: DittoNetworkMonitor? = null
+                val nativeEntered = AtomicBoolean(false)
                 try {
                     calls.invoke {
                         admit {
+                            nativeEntered.set(true)
                             engine = DittoPluginEngine.forSdk(context, provisioning, PrivateGroups.forApp(context))
                         }
                     }
@@ -781,6 +806,9 @@ internal class PluginOnlyStartup(
                                 check(active.closeHostEgress()) {
                                     "Ditto host egress did not drain"
                                 }
+                                check(pointRetry?.awaitClosed() != false && network.awaitClosed()) {
+                                    "Ditto workers did not drain"
+                                }
                                 try {
                                     calls.invoke { active.runtime.stopSync() }
                                 } finally {
@@ -789,17 +817,19 @@ internal class PluginOnlyStartup(
                             } finally {
                                 calls.shutdown()
                             }
-                            proven = pointRetry?.awaitClosed() != false &&
-                                network.awaitClosed() && calls.awaitClosed()
+                            proven = calls.awaitClosed()
                         }
 
                         override fun shutdownProven() = proven
+
+                        override fun fenceUncertain() = PointAccessGate.process.poison()
 
                         override fun refreshPermissions() {
                             calls.invoke { admit { active.runtime.refreshPermissions() } }
                         }
                     }
                 } catch (error: Exception) {
+                    if (nativeEntered.get() || calls.isUncertain()) PointAccessGate.process.poison()
                     try {
                         monitor?.close()
                         engine?.let { active -> calls.invoke { active.runtime.close() } }

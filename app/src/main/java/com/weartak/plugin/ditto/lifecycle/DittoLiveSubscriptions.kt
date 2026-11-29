@@ -35,7 +35,12 @@ internal class DittoLiveSubscriptions(
         fun documents(): List<Map<String, Any?>>
 
         /** Unbounded per-document visit used only for local sensitive cleanup of rejected snapshots. */
-        fun scan(visit: (Map<String, Any?>) -> Unit) = documents().forEach(visit)
+        fun scan(valid: () -> Boolean, visit: (Map<String, Any?>) -> Unit) {
+            for (document in documents()) {
+                if (!valid()) return
+                visit(document)
+            }
+        }
     }
 
     /** Persisted daily gate; the attempt is recorded before eviction so failures cannot loop. */
@@ -110,7 +115,7 @@ internal class DittoLiveSubscriptions(
         val created = mutableListOf<Closeable>()
         try {
             for (collection in COLLECTIONS) {
-                check(valid()) { "Ditto observer session unavailable" }
+                check(active()) { "Ditto observer session unavailable" }
                 val query = when (collection) {
                     "chat" -> DittoChatRetentionPolicy.subscriptionQuery(cutoff)
                     else -> {
@@ -154,7 +159,9 @@ internal class DittoLiveSubscriptions(
      */
     private fun retainChat(cutoff: Long) {
         val gate = retention ?: return
+        check(active()) { "Ditto observer session unavailable" }
         if (!gate.due(cutoff)) return
+        check(active()) { "Ditto observer session unavailable" }
         if (!gate.record(cutoff)) {
             Log.w(TAG, "Chat retention gate unavailable; eviction deferred")
             return
@@ -168,6 +175,7 @@ internal class DittoLiveSubscriptions(
         }
         chat?.close()
         try {
+            check(active()) { "Ditto observer session unavailable" }
             evict("chat", DittoChatRetentionPolicy.expiredQuery(cutoff))
         } catch (error: Exception) {
             Log.w(TAG, "Chat retention eviction failed: ${error.javaClass.simpleName}")
@@ -177,7 +185,9 @@ internal class DittoLiveSubscriptions(
     /** Local-only cleanup; failures retry on the next snapshot. Never logs document content. */
     private fun scrubSensitive(collection: String, document: Map<String, Any?>) {
         try {
+            if (!active()) return
             if (!DittoCotXml.containsSensitiveDocument(document)) return
+            if (!active()) return
             evict(collection, "_id == ${idLiteral(document["_id"])}")
         } catch (error: Exception) {
             Log.w(TAG, "Sensitive Ditto cleanup failed; retrying on the next snapshot")
@@ -210,7 +220,7 @@ internal class DittoLiveSubscriptions(
                         // Legacy Core parity: reject this snapshot only and keep observing; limits stay enforced.
                         Log.w(TAG, "Ditto snapshot rejected: collection=$collection reason=too-large")
                         try {
-                            snapshot.scan { scrubSensitive(collection, it) }
+                            if (active()) snapshot.scan(::active) { scrubSensitive(collection, it) }
                         } catch (_: Exception) {
                             Log.w(TAG, "Could not inspect rejected Ditto snapshot for cleanup")
                         }
@@ -349,8 +359,9 @@ internal class DittoLiveSubscriptions(
                                     }
                                 }
                             }
-                        override fun scan(visit: (Map<String, Any?>) -> Unit) {
-                            result.items.forEach { item ->
+                        override fun scan(valid: () -> Boolean, visit: (Map<String, Any?>) -> Unit) {
+                            for (item in result.items) {
+                                if (!valid()) return
                                 try {
                                     visit(item.value.toMap())
                                 } catch (_: Exception) {

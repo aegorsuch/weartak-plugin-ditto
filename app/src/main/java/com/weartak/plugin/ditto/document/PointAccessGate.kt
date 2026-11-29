@@ -7,6 +7,7 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
     private var runtimeDepth = 0
     private var importing = false
     private var poisoned = false
+    private var retiring = false
     private var nativeClaimed = false
     private var storageNamespace: String? = null
     private var revision = 0L
@@ -27,7 +28,9 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
 
     fun registerInbox(inbox: PointOperationInbox) {
         synchronized(lock) {
-            check(runtimeOwner == null && !importing && !poisoned) { "Point inbox installation unavailable" }
+            check(runtimeOwner == null && !importing && !poisoned && !retiring) {
+                "Point inbox installation unavailable"
+            }
             inboxes.add(inbox)
         }
     }
@@ -151,14 +154,16 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
 
     fun claimNative() {
         synchronized(lock) {
-            check(!poisoned && !importing) { "Point storage unavailable" }
+            check(!poisoned && !importing && (!retiring || runtimeOwner === Thread.currentThread())) {
+                "Point storage unavailable"
+            }
             nativeClaimed = true
         }
     }
 
     fun claimStorageNamespace(namespace: String) = synchronized(lock) {
         require(namespace.matches(Regex("[0-9a-f]{64}"))) { "Invalid point storage namespace" }
-        check(!poisoned && !importing) { "Point storage unavailable" }
+        check(!poisoned && !importing && !retiring) { "Point storage unavailable" }
         if (storageNamespace == null) {
             check(!nativeClaimed && inboxes.isEmpty()) { "Point storage ownership unavailable" }
             storageNamespace = namespace
@@ -168,15 +173,19 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
     }
 
     fun checkStorageNamespace(namespace: String?) = synchronized(lock) {
-        check(storageNamespace == namespace) { "Point storage ownership unavailable" }
+        check(!retiring && !poisoned && storageNamespace == namespace) { "Point storage ownership unavailable" }
     }
 
     fun <T> runtime(block: (Long) -> T): T {
         val version = synchronized(lock) {
-            while (runtimeOwner != null && runtimeOwner !== Thread.currentThread() && !poisoned && !importing) {
+            while (runtimeOwner != null && runtimeOwner !== Thread.currentThread() &&
+                !poisoned && !importing && !retiring
+            ) {
                 lock.wait()
             }
-            check(!poisoned && !importing) { "Point storage unavailable" }
+            check(!poisoned && !importing && (!retiring || runtimeOwner === Thread.currentThread())) {
+                "Point storage unavailable"
+            }
             runtimeOwner = Thread.currentThread()
             runtimeDepth++
             revision
@@ -196,7 +205,7 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
 
     fun <T> import(block: () -> T): T {
         synchronized(lock) {
-            check(!poisoned && !importing && !nativeClaimed && runtimeOwner == null) {
+            check(!poisoned && !retiring && !importing && !nativeClaimed && runtimeOwner == null) {
                 "Point storage unavailable"
             }
             importing = true
@@ -215,6 +224,40 @@ internal class PointAccessGate(private val requireInbox: Boolean = false) {
                 importing = false
                 lock.notifyAll()
             }
+        }
+    }
+
+    /** Retires this gate permanently; success drains only work admitted through this gate. */
+    fun retire(timeoutMillis: Long): Boolean {
+        require(timeoutMillis > 0)
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        synchronized(lock) {
+            check(runtimeOwner !== Thread.currentThread()) { "Point retirement cannot drain itself" }
+            if (poisoned) return false
+            retiring = true
+            lock.notifyAll()
+            while (runtimeOwner != null || importing) {
+                if (poisoned) return false
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) {
+                    poisoned = true
+                    lock.notifyAll()
+                    return false
+                }
+                try {
+                    lock.wait(maxOf(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remaining)))
+                } catch (_: InterruptedException) {
+                    poisoned = true
+                    lock.notifyAll()
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            if (poisoned || hydrationBlocked || uncertainDirect.isNotEmpty()) {
+                poisoned = true
+                return false
+            }
+            return true
         }
     }
 
