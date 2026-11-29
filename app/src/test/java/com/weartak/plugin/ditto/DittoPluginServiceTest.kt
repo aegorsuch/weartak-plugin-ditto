@@ -53,6 +53,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowBinder
 import java.io.IOException
 import java.util.concurrent.AbstractExecutorService
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.spec.SecretKeySpec
 
@@ -61,6 +63,7 @@ class DittoPluginServiceTest {
     private val hostUid = 12345
     private val otherUid = 12346
     private val hostPackage = "example.host"
+    private val serviceBindings = mutableListOf<DittoPluginBinder>()
 
     private fun boundBinder(groups: PrivateGroups? = null, forwarding: CotForwardingSetting? = null): DittoPluginBinder {
         if (groups != null) {
@@ -75,7 +78,8 @@ class DittoPluginServiceTest {
             )
         }
         val service = Robolectric.buildService(DittoPluginService::class.java).create().get()
-        return service.onBind(Intent(WearTakPluginContract.ACTION_PLUGIN_SERVICE)) as DittoPluginBinder
+        return (service.onBind(Intent(WearTakPluginContract.ACTION_PLUGIN_SERVICE)) as DittoPluginBinder)
+            .also(serviceBindings::add)
     }
 
     private class TestGroupStorage : GroupBlobStore {
@@ -171,7 +175,10 @@ class DittoPluginServiceTest {
     }
 
     @After
-    fun resetCaller() = ShadowBinder.reset()
+    fun resetCaller() {
+        serviceBindings.forEach { it.close() }
+        ShadowBinder.reset()
+    }
 
     @Test
     fun `preactivation does not start legacy runtime when controls are missing`() {
@@ -370,6 +377,7 @@ class DittoPluginServiceTest {
         binder.startPlugin()
         assertEquals(PluginLifecycleState.READY, binder.getStatus().state)
         assertEquals(DittoPluginBinder.UNAVAILABLE, binder.getStatus().message)
+        binder.close()
         binder.shutdownPlugin()
         binder.initializePluginV2(init(), null, null)
         assertEquals(PluginLifecycleState.SHUTDOWN, binder.getStatus().state)
@@ -870,6 +878,69 @@ class DittoPluginServiceTest {
         assertEquals(PluginLifecycleState.READY, binder.getStatus().state)
         binder.shutdownPlugin()
         assertEquals(PluginLifecycleState.SHUTDOWN, binder.getStatus().state)
+    }
+
+    @Test
+    fun `registry fences binding replacement until close finishes`() {
+        val registry = PluginBindingRegistry()
+        val first = binderWithExecutor(QueuedExecutor())
+        val second = binderWithExecutor(QueuedExecutor())
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closeStarted = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            assertNull(registry.withCurrentBinding { it })
+            assertTrue(first.registerBinding(registry))
+            assertFalse(second.registerBinding(registry))
+            val observation = pool.submit<DittoPluginBinder?> {
+                registry.withCurrentBinding {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    it
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val close = pool.submit {
+                closeStarted.countDown()
+                first.close()
+            }
+            assertTrue(closeStarted.await(5, TimeUnit.SECONDS))
+            assertFalse(close.isDone)
+            assertFalse(second.registerBinding(registry))
+            release.countDown()
+            assertSame(first, observation.get(5, TimeUnit.SECONDS))
+            close.get(5, TimeUnit.SECONDS)
+            assertNull(registry.withCurrentBinding { it })
+            assertTrue(second.registerBinding(registry))
+            assertSame(second, registry.withCurrentBinding { it })
+            first.close()
+            assertSame(second, registry.withCurrentBinding { it })
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+            first.close()
+            second.close()
+        }
+    }
+
+    @Test
+    fun `competing service cannot replace a live binding`() {
+        val firstService = Robolectric.buildService(DittoPluginService::class.java).create().get()
+        val secondService = Robolectric.buildService(DittoPluginService::class.java).create().get()
+        val intent = Intent(WearTakPluginContract.ACTION_PLUGIN_SERVICE)
+        try {
+            val first = firstService.onBind(intent)
+            assertNotNull(first)
+            assertNull(secondService.onBind(intent))
+            firstService.onUnbind(intent)
+            val second = secondService.onBind(intent)
+            assertNotNull(second)
+            assertNotSame(first, second)
+        } finally {
+            firstService.onDestroy()
+            secondService.onDestroy()
+        }
     }
 
     @Test

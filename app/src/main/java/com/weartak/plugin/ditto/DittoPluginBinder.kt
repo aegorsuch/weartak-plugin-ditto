@@ -57,6 +57,7 @@ internal class DittoPluginBinder(
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
     private var closed = false
+    private var bindingRegistry: PluginBindingRegistry? = null
     @Volatile private var host: Host? = null
     private var hostCallback: IWearTakHostCallback? = null
     private val routeStatus = DittoRouteStatus(routeExecutor)
@@ -259,7 +260,24 @@ internal class DittoPluginBinder(
         Unit
     }
 
+    internal fun registerBinding(registry: PluginBindingRegistry): Boolean = synchronized(lock) {
+        check(!closed && bindingRegistry == null) { "Plugin binding unavailable" }
+        if (!registry.register(this)) return@synchronized false
+        bindingRegistry = registry
+        true
+    }
+
+    internal fun <T> withRegisteredBinding(
+        registry: PluginBindingRegistry,
+        action: (DittoPluginBinder) -> T,
+    ): T? = synchronized(lock) {
+        if (closed || bindingRegistry !== registry || !registry.isCurrent(this)) return@synchronized null
+        val result = action(this)
+        if (closed || bindingRegistry !== registry || !registry.isCurrent(this)) null else result
+    }
+
     internal fun close() = synchronized(lock) {
+        if (closed) return@synchronized
         closed = true
         host = null
         hostCallback = null
@@ -273,6 +291,8 @@ internal class DittoPluginBinder(
         releaseRuntime()
         routeStatus.close()
         lifecycle.dispatch(PluginLifecycleEvent.RESET)
+        bindingRegistry?.unregister(this)
+        bindingRegistry = null
     }
 
     private fun releaseRuntime() {
