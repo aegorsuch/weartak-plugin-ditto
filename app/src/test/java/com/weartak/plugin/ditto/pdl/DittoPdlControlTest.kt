@@ -3,8 +3,10 @@ package com.weartak.plugin.ditto.pdl
 
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PermissionInfo
 import android.os.Binder
 import android.os.IBinder
+import android.os.RemoteException
 import com.weartak.plugin.sdk.dittopdl.v1.DittoPdlApplyResultV1
 import com.weartak.plugin.sdk.dittopdl.v1.DittoPdlContractV1
 import com.weartak.plugin.sdk.dittopdl.v1.DittoPdlSessionResultV1
@@ -24,8 +26,10 @@ class DittoPdlControlTest {
     private class Token : Binder() {
         private var recipient: IBinder.DeathRecipient? = null
         private var alive = true
+        var rejectDeathRegistration = false
         override fun isBinderAlive() = alive
         override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+            if (rejectDeathRegistration) throw RemoteException("unavailable")
             this.recipient = recipient
         }
         override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean {
@@ -46,6 +50,10 @@ class DittoPdlControlTest {
         val info = context.packageManager.getServiceInfo(ComponentName(context, DittoPdlServiceV1::class.java), 0)
         assertTrue(info.exported)
         assertEquals(DittoPdlContractV1.BIND_PERMISSION, info.permission)
+        assertEquals(
+            PermissionInfo.PROTECTION_SIGNATURE,
+            context.packageManager.getPermissionInfo(DittoPdlContractV1.BIND_PERMISSION, 0).protection,
+        )
         val service = Robolectric.buildService(DittoPdlServiceV1::class.java).create()
         try {
             assertNull(service.get().onBind(Intent("unexpected")))
@@ -92,6 +100,15 @@ class DittoPdlControlTest {
         assertEquals(DittoPdlApplyResultV1.INACTIVE_SESSION, control.applyCustomPdl(first, "op-1", "identity"))
         assertEquals(DittoPdlSessionResultV1.OK, control.openSession(second))
         assertEquals(DittoPdlContractV1.VERSION, control.getVersion(second))
+        control.close()
+    }
+
+    @Test
+    fun `failed death registration cannot establish session`() {
+        val control = DittoPdlControl({ 123 }, { it == 123 })
+        val token = Token().apply { rejectDeathRegistration = true }
+        assertEquals(DittoPdlSessionResultV1.UNAVAILABLE, control.openSession(token))
+        assertEquals(DittoPdlContractV1.VERSION_UNAVAILABLE, control.getVersion(token))
         control.close()
     }
 
