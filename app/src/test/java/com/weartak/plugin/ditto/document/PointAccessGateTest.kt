@@ -47,7 +47,7 @@ class PointAccessGateTest {
         } finally {
             finish.countDown()
             executor.shutdownNow()
-            executor.awaitTermination(5, Time.SECONDS)
+            executor.awaitTermination(5, TimeUnit.SECONDS)
         }
     }
 
