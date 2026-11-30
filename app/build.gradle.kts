@@ -6,6 +6,7 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.util.Base64
+import java.util.Locale
 import org.gradle.BuildAdapter
 import org.gradle.BuildResult
 import com.weartak.version.WearVersion
@@ -71,6 +72,9 @@ if (communityPdl.isNotEmpty() &&
     throw GradleException("DITTO_COMMUNITY_IDENTITY has invalid encoding.")
 }
 
+if (!System.getProperty("os.name").lowercase(Locale.ROOT).startsWith("linux")) {
+    throw GradleException("WearTAK SDK is qualified for Linux only; Windows builds require a verified SDK hash.")
+}
 val sdkPath = providers.gradleProperty("weartakPluginSdkAar").orNull
     ?: throw GradleException("Set -PweartakPluginSdkAar to the verified combined WearTAK SDK AAR.")
 val sdkFile = file(sdkPath)
@@ -87,11 +91,7 @@ sdkFile.inputStream().use { input ->
     }
 }
 val sdkHash = sdkDigest.digest().joinToString("") { "%02x".format(it) }
-val approvedSdkHashes = setOf(
-    "1b3085b77b58b30b253726b0feea427331cbf33fbad99697f210b718c84fde80",
-    "a0cc27146c4aaba0945dee4c675d4bf6633b3a6a4404b39d4bbb76f080b65e16",
-)
-if (sdkHash !in approvedSdkHashes) {
+if (sdkHash != "a419d47bdd69dfde5e516d60e309ebd5857d4dd6578a608fe6e5939ac195090c") {
     throw GradleException("WearTAK SDK AAR does not match the pinned combined SDK hash.")
 }
 

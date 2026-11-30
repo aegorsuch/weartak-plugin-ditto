@@ -66,6 +66,21 @@ plugin_tests:
     - if: '$CI_COMMIT_BRANCH'
     - if: '$CI_COMMIT_TAG'
 
+qualify_weartak_375_ditto_sdk_linux:
+  extends: [.gradle_image, .artifactory_credentials]
+  stage: test
+  script:
+    - |
+      set -eu
+      GRADLE_ROOT="$( ( unset CI_JOB_TOKEN; sh ci/prepare_gradle.sh ) )"
+      export GRADLE_USER_HOME="$GRADLE_ROOT/gradle-home"
+      sh ci/qualify_pdl_sdk_linux.sh
+  rules:
+    - if: '$CI_SERVER_HOST == "git.tak.gov" && $CI_PROJECT_PATH == "weartak-plugins/weartak-plugin-ditto" && $CI_COMMIT_BRANCH == "aegorsuch-weartak-375-ditto-pdl-plugin"'
+      when: manual
+      allow_failure: true
+    - when: never
+
 signed_default_branch_build:
   extends: [.gradle_image, .artifactory_credentials]
   stage: build

@@ -35,10 +35,17 @@ internal class PdlOwnedState(
     override fun toString(): String = "PdlOwnedState(redacted)"
 }
 
+internal class PdlIdentityRevision
+
+internal class PdlIdentitySnapshot(val identity: String?, val revision: PdlIdentityRevision) {
+    override fun toString(): String = "PdlIdentitySnapshot(redacted)"
+}
+
 internal class PdlMigrationStore(
     private val storage: GroupBlobStore,
     private val key: SecretKey,
 ) {
+    private var identityRevision = PdlIdentityRevision()
     private class Pending(val id: String, val nonce: ByteArray, val selection: PdlSelection)
     private class SettingsTransfer(val id: String, val nonce: ByteArray, val value: PdlOwnedState)
     private class State(
@@ -111,6 +118,17 @@ internal class PdlMigrationStore(
             PdlSource.CUSTOM -> settings.custom
         }?.takeIf(String::isNotBlank)
     }
+
+    @Synchronized
+    fun selectedIdentitySnapshot(): PdlIdentitySnapshot =
+        PdlIdentitySnapshot(selectedIdentity(), identityRevision)
+
+    @Synchronized
+    fun isCurrentIdentityRevision(revision: PdlIdentityRevision): Boolean =
+        identityRevision === revision
+
+    @Synchronized
+    fun currentIdentityRevision(): PdlIdentityRevision = identityRevision
 
     @Synchronized
     fun owned(): PdlOwnedState {
@@ -379,6 +397,7 @@ internal class PdlMigrationStore(
             cipher.updateAAD(AAD)
             val encrypted = cipher.doFinal(plain)
             check(cipher.iv.size == 12 && encrypted.size + 13 <= MAX_STATE_BYTES) { "Invalid PDL storage" }
+            identityRevision = PdlIdentityRevision()
             storage.write(byteArrayOf(1) + cipher.iv + encrypted)
         } finally {
             plain.fill(0)

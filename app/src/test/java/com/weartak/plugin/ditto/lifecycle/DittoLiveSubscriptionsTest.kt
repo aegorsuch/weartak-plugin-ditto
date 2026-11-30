@@ -177,6 +177,41 @@ class DittoLiveSubscriptionsTest {
     }
 
     @Test
+    fun `retired observer cannot evict from a queued oversized snapshot`() {
+        val backend = Backend()
+        val scanning = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val evictions = AtomicInteger()
+        val live = DittoLiveSubscriptions(
+            backend::subscribe, backend::observe, { _, _, _ -> fail("Unexpected delivery") },
+            { true }, { fail("Unexpected failure") },
+            evict = { _, _ -> evictions.incrementAndGet() },
+        )
+        val snapshot = object : DittoLiveSubscriptions.Snapshot {
+            override fun documents(): List<Map<String, Any?>> = throw DittoLiveSubscriptions.SnapshotTooLarge()
+            override fun scan(valid: () -> Boolean, visit: (Map<String, Any?>) -> Unit) {
+                scanning.countDown()
+                check(finish.await(5, TimeUnit.SECONDS))
+                visit(mapOf("_id" to "synthetic", "msg" to "#WearTAKCommand enrollServer synthetic"))
+            }
+            override fun close() = Unit
+        }
+        try {
+            live.start()
+            checkNotNull(backend.callbacks["chat"])(snapshot) { fail("Retired observer advanced") }
+            assertTrue(scanning.await(5, TimeUnit.SECONDS))
+            live.close()
+            assertFalse(live.awaitClosed(50))
+            finish.countDown()
+            assertTrue(live.awaitClosed(5_000))
+            assertEquals(0, evictions.get())
+        } finally {
+            finish.countDown()
+            live.close()
+        }
+    }
+
+    @Test
     fun `chat retention evicts locally once per persisted day before subscribing`() {
         val prefs = org.robolectric.RuntimeEnvironment.getApplication()
             .getSharedPreferences("synthetic-retention-${java.util.UUID.randomUUID()}", android.content.Context.MODE_PRIVATE)

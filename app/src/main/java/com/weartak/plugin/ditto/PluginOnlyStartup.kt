@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.RemoteException
 import android.util.Log
+import com.weartak.plugin.ditto.document.PointAccessGate
 import com.weartak.plugin.ditto.group.PrivateGroups
 import com.weartak.plugin.ditto.lifecycle.DittoBleSession
 import com.weartak.plugin.ditto.lifecycle.DittoCommunityProvisioning
@@ -23,6 +24,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal interface PluginOnlyEngine : AutoCloseable {
     fun publish(xml: String, valid: () -> Boolean)
@@ -36,33 +38,46 @@ internal interface PluginOnlyEngine : AutoCloseable {
         failed: () -> Unit,
     ) = Unit
     fun shutdownProven(): Boolean = false
+    fun fenceUncertain() = Unit
     fun refreshPermissions() = Unit
 }
 
 internal class PluginOnlyIdentitySelection(
     private val defaultIdentity: String,
     private val hasStoredSettings: () -> Boolean,
-    private val storedIdentity: () -> String?,
+    private val storedIdentity: () -> PdlIdentitySnapshot,
+    private val isCurrentRevision: (PdlIdentityRevision) -> Boolean,
 ) {
-    @Volatile private var selected: String? = null
+    @Volatile private var selected: PdlIdentitySnapshot? = null
 
     fun refresh() {
         selected = if (hasStoredSettings()) {
             storedIdentity()
         } else {
-            defaultIdentity.takeIf(String::isNotBlank)
+            null
         }
     }
 
-    fun isConfigured(): Boolean = !selected.isNullOrBlank()
+    fun isConfigured(): Boolean = !selectedIdentity().isNullOrBlank()
 
-    fun selectedIdentity(): String? = selected
+    fun selectedIdentity(): String? {
+        val snapshot = selected
+        return if (snapshot == null) defaultIdentity.takeIf(String::isNotBlank) else snapshot.identity
+    }
+
+    /** A current revision identifies only the saved selection, not an active runtime. */
+    fun currentRevision(): PdlIdentityRevision? {
+        val revision = selected?.revision ?: return null
+        return revision.takeIf(isCurrentRevision)
+    }
 }
 
 internal class PluginOnlyRuntimeGate {
     private val monitor = java.lang.Object()
     private var owner: Any? = null
     private var uncertain = false
+    // A returned SDK close has no independent native-worker termination receipt.
+    private var nativeAdmissionAttempted = false
 
     fun acquire(requester: Any, timeoutMillis: Long): Boolean {
         require(timeoutMillis > 0)
@@ -89,9 +104,17 @@ internal class PluginOnlyRuntimeGate {
 
     fun release(requester: Any, provenStopped: Boolean) = synchronized(monitor) {
         if (owner !== requester) return@synchronized
-        if (provenStopped) owner = null else uncertain = true
+        if (!provenStopped) uncertain = true
+        else if (!uncertain) owner = null
         monitor.notifyAll()
     }
+
+    fun recordNativeAdmission(requester: Any) = synchronized(monitor) {
+        check(owner === requester && !uncertain) { "Runtime ownership unavailable" }
+        nativeAdmissionAttempted = true
+    }
+
+    fun hasNativeAdmission(): Boolean = synchronized(monitor) { nativeAdmissionAttempted }
 
     companion object {
         val PROCESS = PluginOnlyRuntimeGate()
@@ -110,6 +133,8 @@ internal class PluginOnlyStartup(
     private val communityIdentity: () -> String = { "" },
     private val prepareStart: () -> Unit = {},
     private val processGate: PluginOnlyRuntimeGate = PluginOnlyRuntimeGate.PROCESS,
+    private val selectedRevision: () -> PdlIdentityRevision? = { null },
+    private val isCurrentRevision: (PdlIdentityRevision) -> Boolean = { false },
 ) {
     internal enum class State { UNAVAILABLE, STARTING, STARTED, UNCERTAIN }
     private class ProcessGateUnavailable : IllegalStateException()
@@ -128,9 +153,11 @@ internal class PluginOnlyStartup(
     private var transport: PluginOnlyPliTransport? = null
     private var pointSession: PluginOnlyPointSession? = null
     private var stateListener: ((State) -> Unit)? = null
+    private var startedRevision: PdlIdentityRevision? = null
     private var state = State.UNAVAILABLE
         set(value) {
             if (field == value) return
+            if (value != State.STARTED) startedRevision = null
             field = value
             stateListener?.invoke(value)
         }
@@ -147,16 +174,61 @@ internal class PluginOnlyStartup(
         val death: IBinder.DeathRecipient,
     )
 
-    private class Generation
+    private class Generation {
+        val retirement = LocalRetirementBarrier()
+    }
 
     private data class Cleanup(
         val engine: PluginOnlyEngine?,
         val transport: PluginOnlyPliTransport?,
         val points: PluginOnlyPointSession?,
         val remoteTransportActive: Boolean,
+        val generation: Generation?,
     )
 
     internal fun state(): State = synchronized(lock) { state }
+    /** Process-local observation only; callers must separately fence their host session and operation. */
+    internal fun activeIdentityRevision(): PdlIdentityRevision? = synchronized(lock) {
+        val selected = connection ?: return@synchronized null
+        val revision = startedRevision ?: return@synchronized null
+        if (state != State.STARTED || engine == null || activeGeneration == null ||
+            !current(selected) || !trusted(selected.uid, selected.packageName) ||
+            !isCurrentRevision(revision)
+        ) null else revision
+    }
+
+    /** Proves shutdown only during [operation], which must not start native work; callers must fence their host session. */
+    internal fun <T : Any> withProvenStoppedRuntime(timeoutMillis: Long, operation: () -> T): T =
+        checkNotNull(tryWithProvenStoppedRuntime(timeoutMillis, operation)) { "Plugin-only shutdown not proven" }
+
+    /**
+     * Null means no admission and no callback invocation. Callback failures propagate unchanged:
+     * an ambiguous settings write must not be mistaken for a mutation-free unavailable result.
+     */
+    internal fun <T : Any> tryWithProvenStoppedRuntime(timeoutMillis: Long, operation: () -> T): T? {
+        val reservation = Any()
+        if (!processGate.acquire(reservation, timeoutMillis)) return null
+        try {
+            return synchronized(lock) {
+                if (!stoppedHostIsLive()) return@synchronized null
+                operation()
+            }
+        } finally {
+            processGate.release(reservation, provenStopped = true)
+        }
+    }
+
+    /** Recheck within a held stopped reservation; this observation alone does not admit writes. */
+    internal fun stoppedHostIsLive(): Boolean = synchronized(lock) {
+        val selected = connection ?: return@synchronized false
+        !processGate.hasNativeAdmission() && !closed && trusted(selected.uid, selected.packageName) &&
+            selected.controlBinder.isBinderAlive && selected.transportBinder.isBinderAlive &&
+            selected.pointHostBinder.isBinderAlive &&
+            state == State.UNAVAILABLE && !startupRunning && !cleanupInProgress &&
+            !nativeAdmitted && !accepting && !attempted && activeGeneration == null &&
+            engine == null && transport == null && pointSession == null
+    }
+
     internal fun setStateListener(listener: ((State) -> Unit)?) = synchronized(lock) {
         stateListener = listener
         listener?.invoke(state)
@@ -215,10 +287,8 @@ internal class PluginOnlyStartup(
             }
         }
         if (!shouldPrepare) return
-        prepareStart()
-
         val attempt = synchronized(lock) {
-            if (!enabled() || closed) return@synchronized null
+            if (closed) return@synchronized null
             val current = connection ?: return@synchronized null
             if (cleanupInProgress || startupRunning) {
                 startRequested = true
@@ -237,8 +307,23 @@ internal class PluginOnlyStartup(
             executor.execute {
                 var pending: PluginOnlyEngine? = null
                 var pendingTransport: PluginOnlyPliTransport? = null
+                var gateAcquired = false
                 try {
+                    checkConnection(selected)
+                    if (!processGate.acquire(generation, readTimeoutMillis)) throw ProcessGateUnavailable()
+                    gateAcquired = true
+                    checkConnection(selected)
+                    prepareStart()
+                    val configured = synchronized(lock) {
+                        check(currentConnection(selected)) { "Plugin-only connection unavailable" }
+                        if (!enabled()) {
+                            state = State.UNAVAILABLE
+                            false
+                        } else true
+                    }
+                    if (!configured) return@execute
                     checkValid(selected)
+                    val identityRevision = selectedRevision()
                     val reads = BoundedSdkCalls(readTimeoutMillis)
                     val inputs = try {
                         reads.invoke { readInputs(selected) }
@@ -248,21 +333,21 @@ internal class PluginOnlyStartup(
                     checkValid(selected)
                     val admit: (() -> Unit) -> Unit = { operation ->
                         check(trusted(selected.uid, selected.packageName)) { "Plugin-only host no longer trusted" }
-                        if (!processGate.acquire(this, readTimeoutMillis)) {
-                            throw ProcessGateUnavailable()
+                        val admission = synchronized(lock) {
+                            check(current(selected) && activeGeneration === generation) {
+                                "Plugin-only generation unavailable"
+                            }
+                            processGate.recordNativeAdmission(generation)
+                            nativeAdmitted = true
+                            checkNotNull(generation.retirement.enter(LocalRetirementBarrier.Kind.CALL)) {
+                                "Plugin-only generation retired"
+                            }
                         }
                         try {
-                            synchronized(lock) {
-                                check(current(selected)) { "Plugin-only connection unavailable" }
-                                nativeAdmitted = true
-                            }
-                        } catch (error: Exception) {
-                            if (!synchronized(lock) { nativeAdmitted }) {
-                                processGate.release(this, provenStopped = true)
-                            }
-                            throw error
+                            operation()
+                        } finally {
+                            admission.close()
                         }
-                        operation()
                     }
                     val started = startEngine(inputs.first, inputs.second, admit) {
                         invalidate(selected.death, generation)
@@ -282,7 +367,7 @@ internal class PluginOnlyStartup(
                     pending = null
                     if (!accepted) {
                         synchronized(lock) { cleanupInProgress = true }
-                        closeEngine(started, null)
+                        closeEngine(started, null, generation)
                     }
                     if (accepted) {
                         val pli = PluginOnlyPliTransport(
@@ -330,6 +415,7 @@ internal class PluginOnlyStartup(
                             if (current(selected) && activeGeneration === generation &&
                                 engine === started && pointSession === points
                             ) {
+                                startedRevision = identityRevision
                                 state = State.STARTED
                                 true
                             } else false
@@ -345,7 +431,7 @@ internal class PluginOnlyStartup(
                     try {
                         if (pending != null) {
                             synchronized(lock) { cleanupInProgress = true }
-                            closeEngine(checkNotNull(pending), null)
+                            closeEngine(checkNotNull(pending), null, generation)
                         }
                     } catch (closeError: Exception) {
                         if (closeError is InterruptedException) Thread.currentThread().interrupt()
@@ -355,7 +441,7 @@ internal class PluginOnlyStartup(
                         nativeAdmitted && engine == null && !cleanupInProgress
                     }
                     if (nativeAdmissionWithoutEngine) {
-                        processGate.release(this, provenStopped = false)
+                        processGate.release(generation, provenStopped = false)
                     }
                     synchronized(lock) {
                         state = if (nativeAdmitted || processGateUnavailable) {
@@ -374,6 +460,12 @@ internal class PluginOnlyStartup(
                             }
                         }
                     } finally {
+                        if (gateAcquired && synchronized(lock) {
+                                !nativeAdmitted && engine == null && !cleanupInProgress
+                            }
+                        ) {
+                            processGate.release(generation, provenStopped = true)
+                        }
                         finishStartup()
                     }
                 }
@@ -432,9 +524,18 @@ internal class PluginOnlyStartup(
         }
     }
 
-    private fun current(selected: Connection): Boolean =
-        enabled() && !closed && accepting && connection === selected && selected.controlBinder.isBinderAlive &&
+    private fun checkConnection(selected: Connection) {
+        check(trusted(selected.uid, selected.packageName) && synchronized(lock) { currentConnection(selected) }) {
+            "Plugin-only connection unavailable"
+        }
+    }
+
+    private fun currentConnection(selected: Connection): Boolean =
+        !closed && accepting && connection === selected && selected.controlBinder.isBinderAlive &&
             selected.transportBinder.isBinderAlive && selected.pointHostBinder.isBinderAlive
+
+    private fun current(selected: Connection): Boolean =
+        enabled() && currentConnection(selected)
 
     /**
      * Mesh grants changed: let the running engine re-read them. Serialized behind any in-flight
@@ -474,6 +575,8 @@ internal class PluginOnlyStartup(
             val previous = connection
             if (recipient != null && previous?.death !== recipient) return
             if (expectedGeneration != null && activeGeneration !== expectedGeneration) return
+            val generation = activeGeneration
+            generation?.retirement?.closeAdmission()
             connection = null
             accepting = false
             startRequested = false
@@ -493,6 +596,7 @@ internal class PluginOnlyStartup(
             Cleanup(
                 result.first, result.second, result.third,
                 remoteTransportActive = previous?.transportBinder?.isBinderAlive == true,
+                generation = generation,
             )
         }
         val revoked = cleanup.points?.revoke() ?: true
@@ -503,13 +607,15 @@ internal class PluginOnlyStartup(
                     closeEngine(
                         cleanup.engine,
                         cleanup.transport,
+                        checkNotNull(cleanup.generation),
                         revoked,
                         cleanup.remoteTransportActive,
                     )
                 }
             } catch (_: RejectedExecutionException) {
                 synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
-                processGate.release(this, provenStopped = false)
+                cleanup.engine.fenceUncertain()
+                cleanup.generation?.let { processGate.release(it, provenStopped = false) }
                 Log.w(TAG, "Plugin-only cleanup could not be scheduled")
             }
         }
@@ -518,22 +624,30 @@ internal class PluginOnlyStartup(
     private fun closeEngine(
         stopped: PluginOnlyEngine,
         pli: PluginOnlyPliTransport?,
+        generation: Generation,
         pointRevoked: Boolean = true,
         remoteTransportActive: Boolean = false,
     ) {
         var proven = false
+        generation.retirement.closeAdmission()
         try {
             val drained = if (remoteTransportActive) {
                 pli?.awaitSessionClosed(readTimeoutMillis) ?: true
             } else {
                 pli?.awaitLocalDrain(readTimeoutMillis) ?: true
             }
-            stopped.close()
-            proven = pointRevoked && drained && stopped.shutdownProven()
+            val callsDrained = generation.retirement.awaitOutboundDrain(readTimeoutMillis)
+            if (callsDrained) {
+                stopped.close()
+                proven = pointRevoked && drained && stopped.shutdownProven()
+            } else {
+                generation.retirement.markUncertain()
+            }
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             Log.w(TAG, "Plugin-only local shutdown failed")
         }
+        if (!proven) stopped.fenceUncertain()
         val restart = synchronized(lock) {
             cleanupInProgress = false
             if (proven) {
@@ -546,7 +660,7 @@ internal class PluginOnlyStartup(
             }
             startRequested && proven && !startupRunning && !closed && connection != null
         }
-        processGate.release(this, proven)
+        processGate.release(generation, proven)
         if (restart) start()
     }
 
@@ -554,6 +668,8 @@ internal class PluginOnlyStartup(
         val cleanup = synchronized(lock) {
             accepting = false
             startRequested = false
+            val generation = activeGeneration
+            generation?.retirement?.closeAdmission()
             activeGeneration = null
             if (nativeAdmitted) state = State.UNCERTAIN else state = State.UNAVAILABLE
             val result = Triple(engine, transport, pointSession)
@@ -563,7 +679,7 @@ internal class PluginOnlyStartup(
             pointSession = null
             if (result.first != null) cleanupInProgress = true
             else if (!startupRunning && !nativeAdmitted && !cleanupInProgress) attempted = false
-            Cleanup(result.first, result.second, result.third, remoteTransportActive)
+            Cleanup(result.first, result.second, result.third, remoteTransportActive, generation)
         }
         val revoked = cleanup.points?.revoke() ?: true
         cleanup.transport?.close()
@@ -571,12 +687,14 @@ internal class PluginOnlyStartup(
             try {
                 executor.execute {
                     closeEngine(
-                        cleanup.engine, cleanup.transport, revoked, cleanup.remoteTransportActive,
+                        cleanup.engine, cleanup.transport, checkNotNull(cleanup.generation),
+                        revoked, cleanup.remoteTransportActive,
                     )
                 }
             } catch (_: RejectedExecutionException) {
                 synchronized(lock) { cleanupInProgress = false; state = State.UNCERTAIN }
-                processGate.release(this, provenStopped = false)
+                cleanup.engine.fenceUncertain()
+                cleanup.generation?.let { processGate.release(it, provenStopped = false) }
                 Log.w(TAG, "Plugin-only local shutdown could not be scheduled")
             }
         }
@@ -616,7 +734,8 @@ internal class PluginOnlyStartup(
                         verifyMissingState = BuildConfig.DITTO_COMMUNITY_IDENTITY.isNotBlank(),
                     )
                 },
-                { settings.selectedIdentity() },
+                { settings.selectedIdentitySnapshot() },
+                { settings.isCurrentIdentityRevision(it) },
             )
             return PluginOnlyStartup(
                 identitySelection::isConfigured,
@@ -624,9 +743,11 @@ internal class PluginOnlyStartup(
                 val calls = BoundedSdkCalls(5_000)
                 var engine: DittoPluginEngine? = null
                 var monitor: DittoNetworkMonitor? = null
+                val nativeEntered = AtomicBoolean(false)
                 try {
                     calls.invoke {
                         admit {
+                            nativeEntered.set(true)
                             engine = DittoPluginEngine.forSdk(context, provisioning, PrivateGroups.forApp(context))
                         }
                     }
@@ -696,6 +817,9 @@ internal class PluginOnlyStartup(
                                 check(active.closeHostEgress()) {
                                     "Ditto host egress did not drain"
                                 }
+                                check(pointRetry?.awaitClosed() != false && network.awaitClosed()) {
+                                    "Ditto workers did not drain"
+                                }
                                 try {
                                     calls.invoke { active.runtime.stopSync() }
                                 } finally {
@@ -704,17 +828,19 @@ internal class PluginOnlyStartup(
                             } finally {
                                 calls.shutdown()
                             }
-                            proven = pointRetry?.awaitClosed() != false &&
-                                network.awaitClosed() && calls.awaitClosed()
+                            proven = calls.awaitClosed()
                         }
 
                         override fun shutdownProven() = proven
+
+                        override fun fenceUncertain() = PointAccessGate.process.poison()
 
                         override fun refreshPermissions() {
                             calls.invoke { admit { active.runtime.refreshPermissions() } }
                         }
                     }
                 } catch (error: Exception) {
+                    if (nativeEntered.get() || calls.isUncertain()) PointAccessGate.process.poison()
                     try {
                         monitor?.close()
                         engine?.let { active -> calls.invoke { active.runtime.close() } }
@@ -731,6 +857,8 @@ internal class PluginOnlyStartup(
                     checkNotNull(identitySelection.selectedIdentity()) { "Selected PDL unavailable" }
                 },
                 prepareStart = identitySelection::refresh,
+                selectedRevision = identitySelection::currentRevision,
+                isCurrentRevision = { settings.isCurrentIdentityRevision(it) },
             )
         }
     }

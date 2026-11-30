@@ -151,7 +151,9 @@ class PluginOnlyStartupTest {
         val registrations = mutableListOf<Pair<String?, IPointEndpointV1?>>()
         val registerResponses = mutableListOf<Int>()
         var registerResult = PointContractV1.REGISTERED
+        var beforeRegisterReturns: () -> Unit = {}
         override fun register(sessionId: String?, endpoint: IPointEndpointV1?): Int {
+            beforeRegisterReturns()
             registrations += sessionId to endpoint
             events?.add("point-register")
             return if (registerResponses.isEmpty()) registerResult else registerResponses.removeAt(0)
@@ -221,9 +223,11 @@ class PluginOnlyStartupTest {
         communityIdentity: () -> String = ::testPdl,
         prepareStart: () -> Unit = {},
         processGate: PluginOnlyRuntimeGate = PluginOnlyRuntimeGate(),
+        selectedRevision: () -> PdlIdentityRevision? = { null },
+        isCurrentRevision: (PdlIdentityRevision) -> Boolean = { false },
     ) = PluginOnlyStartup(
         enabled, trusted, recovery, startEngine, executor, readTimeoutMillis, communityIdentity, prepareStart,
-        processGate,
+        processGate, selectedRevision, isCurrentRevision,
     )
 
     @Test
@@ -233,13 +237,15 @@ class PluginOnlyStartupTest {
         )) {
             val identity = Identity()
             val control = Control()
+            val executor = Executors.newSingleThreadExecutor()
             val startup = pluginOnlyStartup({ enabled }, { _, _ -> trusted }, FakeRecoveryFence(), { _, _, _, _ ->
                 fail("Engine must remain inactive")
                 engine()
-            })
+            }, executor)
             try {
                 startup.initialize(123, "host", extras(identity, version), control)
                 startup.start()
+                executor.submit {}.get(5, TimeUnit.SECONDS)
                 assertEquals(0, identity.reads)
                 assertEquals(0, control.reads)
                 assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
@@ -255,6 +261,7 @@ class PluginOnlyStartupTest {
         val identity = Identity()
         val control = Control()
         val started = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
         val startup = pluginOnlyStartup(
             { configured },
             { uid, pkg -> uid == 123 && pkg == "host" },
@@ -263,10 +270,12 @@ class PluginOnlyStartupTest {
                 admit { started.countDown() }
                 engine()
             },
+            executor,
         )
         try {
             startup.initialize(123, "host", extras(identity), control)
             startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
             assertEquals(0, identity.reads)
             assertEquals(0, control.reads)
@@ -350,6 +359,240 @@ class PluginOnlyStartupTest {
     }
 
     @Test
+    fun `retired generation cannot admit sdk work after same host restarts`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val admissions = mutableListOf<((() -> Unit) -> Unit)>()
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admissions.add(admit)
+            admit {}
+            engine()
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertEquals(2, admissions.size)
+
+            var effects = 0
+            assertThrows(IllegalStateException::class.java) {
+                admissions[0] { effects++ }
+            }
+            admissions[1] { effects++ }
+            assertEquals(1, effects)
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `stale release cannot retire replacement and uncertain retirement stays poisoned`() {
+        val gate = PluginOnlyRuntimeGate()
+        val first = Any()
+        val second = Any()
+        assertTrue(gate.acquire(first, 50))
+        gate.release(first, provenStopped = true)
+        assertTrue(gate.acquire(second, 50))
+        gate.release(first, provenStopped = true)
+        assertFalse(gate.acquire(Any(), 50))
+        gate.recordNativeAdmission(second)
+        gate.release(second, provenStopped = false)
+        assertThrows(IllegalStateException::class.java) { gate.recordNativeAdmission(second) }
+        gate.release(second, provenStopped = true)
+        assertFalse(gate.acquire(Any(), 50))
+    }
+
+    @Test
+    fun `shutdown drains admitted sdk work before engine close`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val worker = Executors.newSingleThreadExecutor()
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        lateinit var admit: (() -> Unit) -> Unit
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, guard, _ ->
+            admit = guard
+            guard {}
+            engine { closed.countDown() }
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            val work = worker.submit {
+                admit {
+                    entered.countDown()
+                    check(finish.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            startup.stop()
+            assertFalse(closed.await(100, TimeUnit.MILLISECONDS))
+            assertThrows(IllegalStateException::class.java) { admit {} }
+            finish.countDown()
+            work.get(5, TimeUnit.SECONDS)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(0, closed.count)
+            assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
+        } finally {
+            finish.countDown()
+            startup.close()
+            worker.shutdownNow()
+            worker.awaitTermination(5, TimeUnit.SECONDS)
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `undrained sdk work poisons runtime and skips engine close`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val worker = Executors.newSingleThreadExecutor()
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val closes = java.util.concurrent.atomic.AtomicInteger()
+        val fences = java.util.concurrent.atomic.AtomicInteger()
+        lateinit var admit: (() -> Unit) -> Unit
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, guard, _ ->
+            admit = guard
+            guard {}
+            object : PluginOnlyEngine {
+                override fun publish(xml: String, valid: () -> Boolean) = Unit
+                override fun close() { closes.incrementAndGet() }
+                override fun shutdownProven() = true
+                override fun fenceUncertain() { fences.incrementAndGet() }
+            }
+        }, executor, readTimeoutMillis = 1_000)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            val work = worker.submit {
+                admit {
+                    entered.countDown()
+                    check(finish.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            assertEquals(0, closes.get())
+            assertEquals(1, fences.get())
+            finish.countDown()
+            work.get(5, TimeUnit.SECONDS)
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+        } finally {
+            finish.countDown()
+            startup.close()
+            worker.shutdownNow()
+            worker.awaitTermination(5, TimeUnit.SECONDS)
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `stopped runtime reservation excludes active runtime and retains ownership during update`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val updater = Executors.newFixedThreadPool(2)
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val requesting = CountDownLatch(1)
+        val starts = java.util.concurrent.atomic.AtomicInteger()
+        val gate = PluginOnlyRuntimeGate()
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admit { starts.incrementAndGet() }
+            engine()
+        }, executor, processGate = gate)
+        try {
+            assertNull(startup.tryWithProvenStoppedRuntime(50) { fail("Unbound runtime cannot admit a write") })
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(50) { fail("Unbound runtime cannot be proven stopped") }
+            }
+            startup.initialize(123, "host", extras(Identity()), Control())
+            val writeFailure = IllegalStateException("Ambiguous write")
+            assertSame(writeFailure, assertThrows(IllegalStateException::class.java) {
+                startup.tryWithProvenStoppedRuntime(1_000) { throw writeFailure }
+            })
+            val update = updater.submit<String> {
+                startup.withProvenStoppedRuntime(1_000) {
+                    entered.countDown()
+                    check(finish.await(5, TimeUnit.SECONDS))
+                    "saved"
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val requested = updater.submit {
+                requesting.countDown()
+                startup.start()
+            }
+            assertTrue(requesting.await(5, TimeUnit.SECONDS))
+            assertEquals(0, starts.get())
+            finish.countDown()
+            assertEquals("saved", update.get(5, TimeUnit.SECONDS))
+            requested.get(5, TimeUnit.SECONDS)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertNull(startup.tryWithProvenStoppedRuntime(50) { fail("Active runtime cannot admit a write") })
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(50) { fail("Active runtime cannot be proven stopped") }
+            }
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertNull(startup.tryWithProvenStoppedRuntime(1_000) { fail("Native close cannot prove shutdown") })
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(1_000) { fail("Native shutdown is not proven") }
+            }
+            val replacement = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, _, _ ->
+                fail("Replacement must not start")
+                engine()
+            }, processGate = gate)
+            try {
+                replacement.initialize(123, "host", extras(Identity()), Control())
+                assertThrows(IllegalStateException::class.java) {
+                    replacement.withProvenStoppedRuntime(1_000) { fail("Previous native shutdown is not proven") }
+                }
+            } finally {
+                replacement.close()
+            }
+        } finally {
+            finish.countDown()
+            startup.close()
+            updater.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `uncertain cleanup never permits stopped runtime reservation`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val startup = pluginOnlyStartup({ true }, { _, _ -> true }, FakeRecoveryFence(), { _, _, admit, _ ->
+            admit {}
+            engine(proven = false)
+        }, executor)
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            startup.stop()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.UNCERTAIN, startup.state())
+            assertThrows(IllegalStateException::class.java) {
+                startup.withProvenStoppedRuntime(50) { fail("Uncertain runtime cannot be proven stopped") }
+            }
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun `community default and saved selections survive startup`() {
         val community = testPdl("community")
         val custom = testPdl("custom")
@@ -358,19 +601,25 @@ class PluginOnlyStartupTest {
         val selection = PluginOnlyIdentitySelection(
             community,
             { storage.read() != null },
-            { store.selectedIdentity() },
+            { store.selectedIdentitySnapshot() },
+            { store.isCurrentIdentityRevision(it) },
         )
 
         selection.refresh()
         assertEquals(community, selection.selectedIdentity())
+        assertNull(selection.currentRevision())
         store.initializeStandalone(community)
         selection.refresh()
         assertEquals(community, selection.selectedIdentity())
+        assertNotNull(selection.currentRevision())
 
         PdlOwnedSettings.local({ store }, { community }).saveCustom(custom)
+        assertNull(selection.currentRevision())
         selection.refresh()
         assertEquals(custom, selection.selectedIdentity())
+        assertNotNull(selection.currentRevision())
         PdlOwnedSettings.local({ store }, { community }).selectCommunity()
+        assertNull(selection.currentRevision())
         selection.refresh()
         assertEquals(community, selection.selectedIdentity())
     }
@@ -386,7 +635,8 @@ class PluginOnlyStartupTest {
         val selection = PluginOnlyIdentitySelection(
             community,
             { storage.read() != null },
-            { store.selectedIdentity() },
+            { store.selectedIdentitySnapshot() },
+            { store.isCurrentIdentityRevision(it) },
         )
         val usedIdentities = mutableListOf<String>()
         val startup = pluginOnlyStartup(
@@ -402,23 +652,98 @@ class PluginOnlyStartupTest {
                 checkNotNull(selection.selectedIdentity()).also(usedIdentities::add)
             },
             prepareStart = selection::refresh,
+            selectedRevision = selection::currentRevision,
+            isCurrentRevision = store::isCurrentIdentityRevision,
         )
         try {
             startup.initialize(123, "host", extras(Identity()), Control())
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(listOf(community), usedIdentities)
+            assertNull(startup.activeIdentityRevision())
 
             startup.stop()
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(PluginOnlyStartup.State.UNAVAILABLE, startup.state())
 
             store.initializeStandalone(community)
-            settings.saveCustom(custom)
+            val saved = settings.saveCustomWithRevision(custom)
             startup.start()
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(listOf(community, custom), usedIdentities)
             assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertSame(saved.revision, startup.activeIdentityRevision())
+            settings.selectCommunity()
+            assertNull(startup.activeIdentityRevision())
+        } finally {
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `identity snapshot waits for previous runtime ownership release`() {
+        val gate = PluginOnlyRuntimeGate()
+        val holder = Any()
+        assertTrue(gate.acquire(holder, 100))
+        val executor = Executors.newSingleThreadExecutor()
+        val snapshotStarted = CountDownLatch(1)
+        var stored = testPdl("old")
+        var snapshot = stored
+        val identities = mutableListOf<String>()
+        val startup = pluginOnlyStartup(
+            { true }, { _, _ -> true }, FakeRecoveryFence(),
+            { _, _, admit, _ -> admit {}; engine() },
+            executor,
+            communityIdentity = { snapshot.also(identities::add) },
+            prepareStart = { snapshotStarted.countDown(); snapshot = stored },
+            processGate = gate,
+        )
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            assertFalse(snapshotStarted.await(250, TimeUnit.MILLISECONDS))
+            stored = testPdl("new")
+            gate.release(holder, provenStopped = true)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf(stored), identities)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+        } finally {
+            gate.release(holder, provenStopped = true)
+            startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `write during startup cannot confirm stale active identity`() {
+        val community = testPdl("community")
+        val store = PdlMigrationStore(Storage(), SecretKeySpec(ByteArray(32), "AES"))
+        store.initializeStandalone(community)
+        val settings = PdlOwnedSettings.local({ store }, { community })
+        val selection = PluginOnlyIdentitySelection(
+            community, { true }, store::selectedIdentitySnapshot, store::isCurrentIdentityRevision,
+        )
+        val executor = Executors.newSingleThreadExecutor()
+        val startup = pluginOnlyStartup(
+            selection::isConfigured, { _, _ -> true }, FakeRecoveryFence(),
+            { _, _, admit, _ ->
+                settings.saveCustom(testPdl("replacement"))
+                admit {}
+                engine()
+            },
+            executor,
+            communityIdentity = { checkNotNull(selection.selectedIdentity()) },
+            prepareStart = selection::refresh,
+            selectedRevision = selection::currentRevision,
+            isCurrentRevision = store::isCurrentIdentityRevision,
+        )
+        try {
+            startup.initialize(123, "host", extras(Identity()), Control())
+            startup.start()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertNull(startup.activeIdentityRevision())
         } finally {
             startup.close()
             executor.awaitTermination(5, TimeUnit.SECONDS)
@@ -787,6 +1112,38 @@ class PluginOnlyStartupTest {
             assertEquals(2, starts.get())
         } finally {
             startup.close()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `timed out point registration cannot prove local revocation`() {
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val host = PointHost().apply {
+            beforeRegisterReturns = {
+                entered.countDown()
+                check(finish.await(5, TimeUnit.SECONDS))
+                returned.countDown()
+            }
+        }
+        val session = PluginOnlyPointSession(host, "session", 123, { true }, { true }, 100)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val registration = executor.submit { session.register() }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertThrows(java.util.concurrent.ExecutionException::class.java) {
+                registration.get(5, TimeUnit.SECONDS)
+            }
+            assertFalse(session.revoke())
+            finish.countDown()
+            assertTrue(returned.await(5, TimeUnit.SECONDS))
+            assertFalse(session.revoke())
+        } finally {
+            finish.countDown()
+            session.close()
+            executor.shutdownNow()
             executor.awaitTermination(5, TimeUnit.SECONDS)
         }
     }
@@ -1474,6 +1831,71 @@ class PluginOnlyStartupTest {
         } finally {
             release.countDown()
             startup.close()
+            ShadowBinder.reset()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun `registered stopped owner serializes start and rejects replaced host generations`() {
+        val app = RuntimeEnvironment.getApplication()
+        val pm = shadowOf(app.packageManager)
+        val signature = Signature("010203")
+        pm.getInternalMutablePackageInfo(app.packageName).signatures = arrayOf(signature)
+        pm.addPackage(PackageInfo().apply {
+            packageName = "host"
+            applicationInfo = ApplicationInfo().apply { packageName = "host"; uid = 123 }
+            signatures = arrayOf(signature)
+            requestedPermissions = arrayOf(WearTakPluginContract.PERMISSION_BIND_PLUGIN)
+            requestedPermissionsFlags = intArrayOf(PackageInfo.REQUESTED_PERMISSION_GRANTED)
+        })
+        pm.setPackagesForUid(123, "host")
+        ShadowBinder.setCallingUid(123)
+        val startup = pluginOnlyStartup({ false }, { _, _ -> true }, FakeRecoveryFence(), { _, _, _, _ ->
+            throw AssertionError("Saving must not start mesh")
+        }, processGate = PluginOnlyRuntimeGate())
+        val lifecycle = PluginLifecycleMachine().apply { dispatch(PluginLifecycleEvent.BIND_ATTACHED) }
+        val binder = DittoPluginBinder(app, lifecycle, pluginOnly = startup)
+        val registry = PluginBindingRegistry()
+        val workers = Executors.newFixedThreadPool(2)
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val startRequested = CountDownLatch(1)
+        try {
+            assertTrue(binder.registerBinding(registry))
+            val init = PluginInitParcel("host", 123, BuildConfig.APPLICATION_ID, extras(Identity()))
+            binder.initializePluginV2(init, Control(), null)
+            val stale = checkNotNull(registry.hostSnapshot(123))
+            binder.initializePluginV2(init, Control(), null)
+            assertNull(binder.withStoppedPdlOwner(stale) { fail("Stale generation cannot write") })
+            val current = checkNotNull(registry.hostSnapshot(123))
+            val save = workers.submit<String?> {
+                registry.withCurrentBinding { binding ->
+                    binding.withStoppedPdlOwner(current) {
+                        entered.countDown()
+                        check(finish.await(5, TimeUnit.SECONDS))
+                        "saved"
+                    }
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val start = workers.submit {
+                ShadowBinder.setCallingUid(123)
+                startRequested.countDown()
+                binder.startPlugin()
+            }
+            assertTrue(startRequested.await(5, TimeUnit.SECONDS))
+            assertFalse(start.isDone)
+            finish.countDown()
+            assertEquals("saved", save.get(5, TimeUnit.SECONDS))
+            start.get(5, TimeUnit.SECONDS)
+            val requested = checkNotNull(registry.hostSnapshot(123))
+            assertNull(binder.withStoppedPdlOwner(requested) { fail("Requested runtime cannot write") })
+        } finally {
+            finish.countDown()
+            binder.close()
+            workers.shutdownNow()
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS))
             ShadowBinder.reset()
         }
     }

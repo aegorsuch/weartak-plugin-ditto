@@ -312,8 +312,14 @@ internal class PointOperationInbox(
         private const val MAX_FILE_BYTES = 2 * 1024 * 1024
         private val processLock = Any()
 
-        fun forApp(context: Context): PointOperationInbox {
-            val file = File(context.applicationContext.noBackupFilesDir, "ditto-point-operations-v1.bin")
+        fun forApp(
+            context: Context,
+            directory: File = context.applicationContext.noBackupFilesDir,
+            namespace: String? = null,
+            access: PointAccessGate = PointAccessGate.process,
+        ): PointOperationInbox {
+            access.checkStorageNamespace(namespace)
+            val file = File(directory, "ditto-point-operations-v1.bin")
             val pending = File(file.path + ".new")
             val atomic = AtomicGroupBlobStore(file, ::syncDirectory)
             val guarded = object : GroupBlobStore {
@@ -326,7 +332,7 @@ internal class PointOperationInbox(
                     atomic.write(bytes)
                 }
             }
-            return PointOperationInbox(guarded)
+            return PointOperationInbox(guarded, access)
         }
 
         private fun key(domain: String, cutoverId: String, operationId: String): String {

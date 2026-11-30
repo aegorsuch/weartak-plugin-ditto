@@ -475,40 +475,53 @@ internal class DittoPluginEngine(
             }
 
         fun forSdk(context: Context, provisioning: DittoSharedKeyProvisioning, groups: PrivateGroups): DittoPluginEngine {
-            val handle = DittoSdkRuntimeFactory(context, provisioning).create()
-            val ditto = handle.ditto
-            PointOperationInbox.forApp(context)
-            val pointLedger = DittoPointLedger(
-                context.getSharedPreferences("ditto-owned-points", Context.MODE_PRIVATE),
-            )
-            return DittoPluginEngine(
-                handle,
-                readTransport = { ditto.transportConfig },
-                writeTransport = { ditto.transportConfig = it },
-                writeDeviceName = { ditto.deviceName = it },
-                trackWriter = DittoTrackWriter.forSdk(groups, ditto),
-                metadata = {
-                    DittoPliTransport.Metadata(
-                        ditto.presence.graph.localPeer.peerKeyString,
-                        ditto.sdkVersion,
-                        ditto.deviceName,
+            val factory = DittoSdkRuntimeFactory(context, provisioning)
+            val storage = factory.storage
+            val handle = factory.create()
+            try {
+                val ditto = handle.ditto
+                PointOperationInbox.forApp(context, storage.directory, storage.name)
+                val pointLedger = DittoPointLedger(
+                    storage.preferences(context, "owned-points"),
+                )
+                return DittoPluginEngine(
+                    handle,
+                    readTransport = { ditto.transportConfig },
+                    writeTransport = { ditto.transportConfig = it },
+                    writeDeviceName = { ditto.deviceName = it },
+                    trackWriter = DittoTrackWriter.forSdk(groups, ditto),
+                    metadata = {
+                        DittoPliTransport.Metadata(
+                            ditto.presence.graph.localPeer.peerKeyString,
+                            ditto.sdkVersion,
+                            ditto.deviceName,
+                        )
+                    },
+                ).apply {
+                    configurePointEgress(
+                        ledger = pointLedger,
+                        writer = DittoPointWriter.forSdk(ditto),
+                        directory = storage.directory,
                     )
-                },
-            ).apply {
-                configurePointEgress(
-                    ledger = pointLedger,
-                    writer = DittoPointWriter.forSdk(ditto),
-                    directory = context.applicationContext.noBackupFilesDir,
-                )
-                contentWriter = DittoContentWriter.forSdk(groups, ditto)
-                replayJournal = DittoReplayJournal(
-                    context.getSharedPreferences(DittoReplayJournal.PREFERENCES, Context.MODE_PRIVATE),
-                )
-                this.groups = groups
-                blePresence = sdkBlePresence(ditto)
-                chatRetention = DittoChatRetentionGate(
-                    context.getSharedPreferences(DittoChatRetentionGate.PREFERENCES, Context.MODE_PRIVATE),
-                )
+                    contentWriter = DittoContentWriter.forSdk(groups, ditto)
+                    replayJournal = DittoReplayJournal(
+                        storage.preferences(context, "replay-journal"),
+                    )
+                    this.groups = groups
+                    blePresence = sdkBlePresence(ditto)
+                    chatRetention = DittoChatRetentionGate(
+                        storage.preferences(context, "chat-retention"),
+                    )
+                }
+            } catch (error: Exception) {
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                try {
+                    handle.close()
+                } catch (closeError: Exception) {
+                    if (closeError is InterruptedException) Thread.currentThread().interrupt()
+                    error.addSuppressed(closeError)
+                }
+                throw error
             }
         }
 

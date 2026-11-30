@@ -5,6 +5,9 @@ import com.weartak.plugin.ditto.group.GroupBlobStore
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.DeflaterOutputStream
 import javax.crypto.spec.SecretKeySpec
 import org.junit.Assert.*
@@ -79,6 +82,64 @@ class PdlOwnedSettingsTest {
         assertThrows(IllegalStateException::class.java) {
             restored.stage("migration", ByteArray(16), PdlSelection(PdlSource.COMMUNITY, identity("other")))
         }
+    }
+
+    @Test
+    fun `concurrent settings updates preserve both identities`() {
+        val community = identity("community")
+        val custom = identity("custom")
+        val store = PdlMigrationStore(Storage(), SecretKeySpec(ByteArray(32), "AES"))
+        store.initializeStandalone(community)
+        val firstAtCommit = CountDownLatch(1)
+        val allowCommit = CountDownLatch(1)
+        val secondEntered = CountDownLatch(1)
+        val first = PdlOwnedSettings({ store }, { operation ->
+            operation { write ->
+                firstAtCommit.countDown()
+                check(allowCommit.await(5, TimeUnit.SECONDS))
+                write()
+            }
+        }, { community }, { 1_000 })
+        val second = PdlOwnedSettings({ store }, { operation ->
+            secondEntered.countDown()
+            operation { it() }
+        }, { community }, { 1_000 })
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val saved = workers.submit<PdlSettingsView> { first.saveCustom(custom) }
+            assertTrue(firstAtCommit.await(5, TimeUnit.SECONDS))
+            val selected = workers.submit<PdlSettingsView> { second.selectCommunity() }
+            assertTrue(secondEntered.await(5, TimeUnit.SECONDS))
+            try {
+                selected.get(250, TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                // The second operation waits for the first read-modify-write.
+            }
+            allowCommit.countDown()
+            saved.get(5, TimeUnit.SECONDS)
+            selected.get(5, TimeUnit.SECONDS)
+            val owned = store.owned()
+            assertEquals(PdlSource.COMMUNITY, owned.source)
+            assertEquals(custom, owned.custom)
+        } finally {
+            allowCommit.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `identity revision is invalidated on ambiguous storage write`() {
+        val storage = Storage()
+        val store = PdlMigrationStore(storage, SecretKeySpec(ByteArray(32), "AES"))
+        store.initializeStandalone(identity("community"))
+        val previous = store.selectedIdentitySnapshot()
+        assertTrue(store.isCurrentIdentityRevision(previous.revision))
+        assertFalse(previous.toString().contains(checkNotNull(previous.identity)))
+
+        storage.failAfterWrite = true
+        val settings = PdlOwnedSettings.local({ store }, { identity("community") }, { 1_000 })
+        assertThrows(IOException::class.java) { settings.saveCustom(identity("custom")) }
+        assertFalse(store.isCurrentIdentityRevision(previous.revision))
     }
 
     @Test

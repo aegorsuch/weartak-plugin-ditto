@@ -3,6 +3,7 @@ package com.weartak.plugin.ditto.lifecycle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class DittoRuntimeOwnerTest {
@@ -27,6 +28,7 @@ class DittoRuntimeOwnerTest {
 
         assertEquals(StartSyncResult.BLOCKED_MISSING_PROVISIONING_AND_HANDOFF, owner.requestStart())
         assertEquals(0, createCalls)
+        assertEquals("reserved", owner.withNeverAdmittedRuntime { "reserved" })
         assertEquals(DittoRuntimeReleaseResult.NoRuntime, owner.releaseLocalResources())
         assertEquals(0, createCalls)
     }
@@ -47,6 +49,7 @@ class DittoRuntimeOwnerTest {
         assertEquals(StartSyncResult.CALL_RETURNED_WITHOUT_ERROR, owner.requestStart())
         assertEquals(1, createCalls)
         assertEquals(1, runtime.startCalls)
+        assertNull(owner.withNeverAdmittedRuntime { throw AssertionError("Native owner cannot admit settings") })
         assertEquals(0, runtime.stopCalls)
         assertEquals(0, runtime.closeCalls)
 
@@ -55,6 +58,7 @@ class DittoRuntimeOwnerTest {
         assertEquals(DittoCloseResult.CallReturnedWithoutError, result.close)
         assertEquals(1, runtime.stopCalls)
         assertEquals(1, runtime.closeCalls)
+        assertNull(owner.withNeverAdmittedRuntime { throw AssertionError("SDK close cannot retire admission") })
         assertEquals(StartSyncResult.BLOCKED_RUNTIME_RELEASED, owner.requestStart())
     }
 

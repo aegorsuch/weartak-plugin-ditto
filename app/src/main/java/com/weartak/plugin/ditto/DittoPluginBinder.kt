@@ -57,6 +57,7 @@ internal class DittoPluginBinder(
 ) : IWearTakPlugin.Stub() {
     private val lock = Any()
     private var closed = false
+    private var bindingRegistry: PluginBindingRegistry? = null
     @Volatile private var host: Host? = null
     private var hostCallback: IWearTakHostCallback? = null
     private val routeStatus = DittoRouteStatus(routeExecutor)
@@ -66,6 +67,7 @@ internal class DittoPluginBinder(
     private val grantListener: () -> Unit = { runOnModeExecutor { pluginOnly.refreshPermissions() } }
     /** Host asked for the mesh runtime (startPlugin) and has not stopped/shut it down since. */
     private var runtimeRequested = false
+    private var hostGeneration: Any? = null
 
     init {
         pluginOnly.setStateListener {
@@ -178,6 +180,7 @@ internal class DittoPluginBinder(
             Log.w(TAG, "Plugin initialization rejected: ${transition.reason}")
         } else {
             host = proposed
+            hostGeneration = Any()
             routeStatus.initialize(init, pluginOnly.state())
             if (acceptsProfile) pliProfile?.initialize(init.hostExtras) else pliProfile?.clear()
             pluginOnly.initialize(uid, init.hostPackageName, init.hostExtras, control)
@@ -186,6 +189,7 @@ internal class DittoPluginBinder(
     }
 
     override fun startPlugin() = withHost {
+        hostGeneration = Any()
         runtimeRequested = true
         modeListener()
         pluginOnly.start()
@@ -194,6 +198,7 @@ internal class DittoPluginBinder(
     }
 
     override fun stopPlugin() = withHost {
+        hostGeneration = Any()
         runtimeRequested = false
         modeListener()
         pliProfile?.clear()
@@ -203,6 +208,7 @@ internal class DittoPluginBinder(
     }
 
     override fun shutdownPlugin() = withHost {
+        hostGeneration = null
         runtimeRequested = false
         modeListener()
         pliProfile?.clear()
@@ -259,8 +265,70 @@ internal class DittoPluginBinder(
         Unit
     }
 
+    internal fun registerBinding(registry: PluginBindingRegistry): Boolean = synchronized(lock) {
+        check(!closed && bindingRegistry == null) { "Plugin binding unavailable" }
+        if (!registry.register(this)) return@synchronized false
+        bindingRegistry = registry
+        true
+    }
+
+    internal fun <T> withRegisteredBinding(
+        registry: PluginBindingRegistry,
+        action: (DittoPluginBinder) -> T,
+    ): T? = synchronized(lock) {
+        if (closed || bindingRegistry !== registry || !registry.isCurrent(this)) return@synchronized null
+        val result = action(this)
+        if (closed || bindingRegistry !== registry || !registry.isCurrent(this)) null else result
+    }
+
+    /** Host-requested state is not proof of native shutdown or identity activation. */
+    internal fun hostSnapshot(uid: Int): PluginBindingRegistry.HostSnapshot? = synchronized(lock) {
+        val session = host ?: return@synchronized null
+        val generation = hostGeneration ?: return@synchronized null
+        if (closed || session.uid != uid) return@synchronized null
+        if (!isTrustedPackage(uid, session.packageName)) {
+            hostGeneration = null
+            return@synchronized null
+        }
+        PluginBindingRegistry.HostSnapshot(this, generation, uid, runtimeRequested)
+    }
+
+    internal fun isCurrentHostSnapshot(snapshot: PluginBindingRegistry.HostSnapshot): Boolean = synchronized(lock) {
+        val session = host ?: return@synchronized false
+        if (closed || snapshot.binding !== this || snapshot.generation !== hostGeneration ||
+            snapshot.uid != session.uid
+        ) return@synchronized false
+        if (!isTrustedPackage(session.uid, session.packageName)) {
+            hostGeneration = null
+            return@synchronized false
+        }
+        true
+    }
+
+    internal fun <T : Any> withStoppedPdlOwner(
+        snapshot: PluginBindingRegistry.HostSnapshot,
+        operation: () -> T,
+    ): T? = synchronized(lock) {
+        if (!isCurrentHostSnapshot(snapshot)) return@synchronized null
+        // Preactivation owns a separate admission domain; absence is required for this path.
+        if (runtimeRequested || preactivation != null) return@synchronized null
+        if (!DittoOwnershipRegistry.get(context).runtime.isPermanentlyInert()) return@synchronized null
+        runtimeOwner.withNeverAdmittedRuntime {
+            pluginOnly.tryWithProvenStoppedRuntime(1) {
+                operation()
+            }
+        }
+    }
+
+    /** Validity recheck only; the caller must already hold [withStoppedPdlOwner]'s reservation. */
+    internal fun stoppedPdlOwnerIsCurrent(snapshot: PluginBindingRegistry.HostSnapshot): Boolean = synchronized(lock) {
+        isCurrentHostSnapshot(snapshot) && !runtimeRequested && pluginOnly.stoppedHostIsLive()
+    }
+
     internal fun close() = synchronized(lock) {
+        if (closed) return@synchronized
         closed = true
+        hostGeneration = null
         host = null
         hostCallback = null
         PdlModeStatus.removeListener(modeListener)
@@ -273,6 +341,8 @@ internal class DittoPluginBinder(
         releaseRuntime()
         routeStatus.close()
         lifecycle.dispatch(PluginLifecycleEvent.RESET)
+        bindingRegistry?.unregister(this)
+        bindingRegistry = null
     }
 
     private fun releaseRuntime() {
@@ -293,7 +363,11 @@ internal class DittoPluginBinder(
         checkOpen()
         val session = host ?: throw SecurityException("Plugin host not initialized")
         val uid = Binder.getCallingUid()
-        if (uid != session.uid || !isTrustedPackage(uid, session.packageName)) {
+        if (uid != session.uid) {
+            throw SecurityException("Plugin caller not authorized")
+        }
+        if (!isTrustedPackage(uid, session.packageName)) {
+            hostGeneration = null
             throw SecurityException("Plugin caller not authorized")
         }
     }

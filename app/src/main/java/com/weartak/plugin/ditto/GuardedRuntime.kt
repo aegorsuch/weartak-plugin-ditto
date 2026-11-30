@@ -46,6 +46,9 @@ internal class GuardedRuntime(
     private var state = State.IDLE
     private var handle: GuardedRuntimeHandle? = null
 
+    /** Immutable production wiring cannot open a legacy runtime, even through a new lease. */
+    internal fun isPermanentlyInert(): Boolean = factory == null && provisioning == null
+
     @Synchronized
     override fun canAcquireLease() =
         factory != null && provisioning != null && state == State.IDLE && recoveryFence.canBegin()

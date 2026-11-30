@@ -281,8 +281,11 @@ internal class CutoverBinderCoordinator(
         deviceUid: String,
         recovery: RecoveryFence,
         hostRetirementAdmission: ((() -> Unit) -> Unit)? = null,
+        @Suppress("UNUSED_PARAMETER")
         freshNativeStore: () -> Boolean = { false },
+        @Suppress("UNUSED_PARAMETER")
         verifyHydratedStore: () -> Boolean = { false },
+        createRuntime: ((DittoSharedKeyProvisioning) -> GuardedRuntimeHandle)? = null,
     ): CutoverRuntimeSession {
         require(deviceUid.isNotBlank() && deviceUid.length <= 512 && deviceUid.none(Char::isISOControl)) {
             "Invalid host device UID"
@@ -291,17 +294,15 @@ internal class CutoverBinderCoordinator(
             this, recovery,
             startupAdmission = hostRetirementAdmission,
             requireStartupAdmission = true,
-            hydrate = { handle ->
-                val admission = hostRetirementAdmission
-                if (admission == null) false else {
-                    (handle as? OfflinePointHydrationHandle
-                        ?: throw IllegalStateException("Point hydration runtime unavailable")).hydrateOffline { writer ->
-                        PointOperationInbox.forApp(context.applicationContext)
-                        hydrateFirstPointsAdmitted(writer, freshNativeStore, verifyHydratedStore)
+            hydrate = {
+                withCompletedBinding { id ->
+                    check(receipt.pointHydrationPhase(id) == null && pointImporter.originalSnapshotEmpty()) {
+                        "Legacy point identity ownership unproven"
                     }
                 }
+                true
             },
-            create = SdkGuardedRuntimeFactory.forCutoverEngine(
+            create = createRuntime ?: SdkGuardedRuntimeFactory.forCutoverEngine(
                 context.applicationContext, deviceUid, ::valid, withCurrentSession,
             ),
         )

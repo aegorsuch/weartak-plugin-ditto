@@ -18,6 +18,8 @@ internal data class PdlSettingsView(
 internal typealias PdlSettingsCommit = (() -> Unit) -> Unit
 internal typealias PdlSettingsAccess = ((PdlSettingsCommit) -> Unit) -> Unit
 
+internal data class PdlSettingsUpdate(val view: PdlSettingsView, val revision: PdlIdentityRevision)
+
 /**
  * Migration callers supply a gate that fences active runtime work. Standalone settings use
  * [local] and apply identity changes to the next plugin start.
@@ -38,7 +40,9 @@ internal class PdlOwnedSettings(
         PdlOwnedState(PdlSource.COMMUNITY, current.enabled, identity, current.custom)
     }
 
-    fun saveCustom(input: String): PdlSettingsView = update { current ->
+    fun saveCustom(input: String): PdlSettingsView = saveCustomWithRevision(input).view
+
+    fun saveCustomWithRevision(input: String): PdlSettingsUpdate = versionedUpdate { current ->
         val identity = input.trim()
         validate(identity)
         PdlOwnedState(PdlSource.CUSTOM, current.enabled, current.community, identity)
@@ -54,11 +58,15 @@ internal class PdlOwnedSettings(
         DittoCommunityProvisioning.parse(identity, now())
     }
 
-    private fun update(change: (PdlOwnedState) -> PdlOwnedState): PdlSettingsView = guarded { storage, current, commit ->
-        val updated = change(current)
-        commit { storage.replaceOwned(updated) }
-        updated.view()
-    }
+    private fun update(change: (PdlOwnedState) -> PdlOwnedState): PdlSettingsView =
+        versionedUpdate(change).view
+
+    private fun versionedUpdate(change: (PdlOwnedState) -> PdlOwnedState): PdlSettingsUpdate =
+        guarded { storage, current, commit ->
+            val updated = change(current)
+            commit { storage.replaceOwned(updated) }
+            PdlSettingsUpdate(updated.view(), storage.currentIdentityRevision())
+        }
 
     private fun <T> guarded(operation: (PdlMigrationStore, PdlOwnedState, PdlSettingsCommit) -> T): T {
         var entered = false
@@ -67,7 +75,9 @@ internal class PdlOwnedSettings(
             check(!entered) { "Invalid PDL settings gate" }
             entered = true
             val storage = store()
-            result = operation(storage, storage.owned(), commit)
+            synchronized(storage) {
+                result = operation(storage, storage.owned(), commit)
+            }
         }
         check(entered) { "PDL settings unavailable" }
         return checkNotNull(result) { "PDL settings unavailable" }

@@ -25,6 +25,11 @@ internal class PointSnapshotImporter(
     @Synchronized
     fun originalLocalSnapshot(): Map<String, String> = verifiedSnapshot().local.toMap()
 
+    @Synchronized
+    fun originalSnapshotEmpty(): Boolean = verifiedSnapshot().let {
+        it.local.isEmpty() && it.watermarks.isEmpty()
+    }
+
     fun ownedLedger(): DittoPointLedger = DittoPointLedger(local, access)
 
     /** Caller must also prove this import belongs to its current completed cutover binding. */

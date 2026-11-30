@@ -50,7 +50,7 @@ class CutoverBinderCoordinatorTest {
         override fun write(bytes: ByteArray) { value = bytes.copyOf() }
     }
 
-    private inner class Fixture {
+    private inner class Fixture(private val nonEmptyPointSnapshot: Boolean = false) {
         val events = mutableListOf<String>()
         val pdlStore = PdlMigrationStore(Storage(), SecretKeySpec(ByteArray(32), "AES"))
         val receipt = CutoverReceiptStore(Storage())
@@ -75,8 +75,14 @@ class CutoverBinderCoordinatorTest {
             DataOutputStream(bytes).use {
                 it.write("WTPAIR01".toByteArray(Charsets.US_ASCII))
                 it.writeInt(1)
+                it.writeInt(if (nonEmptyPointSnapshot) 1 else 0)
                 it.writeInt(0)
-                it.writeInt(0)
+                if (nonEmptyPointSnapshot) {
+                    val record = """{"uid":"point","owner":"alice","deleted":true}""".toByteArray()
+                    it.write(DittoCotDocument.digest("point").toByteArray(Charsets.US_ASCII))
+                    it.writeInt(record.size)
+                    it.write(record)
+                }
             }
         }.toByteArray()
         val payload = File(folder.root, UUID.randomUUID().toString()).also { it.writeBytes(frame) }
@@ -109,7 +115,7 @@ class CutoverBinderCoordinatorTest {
                     putByteArray("nonce", ByteArray(16) { nonceByte })
                     putParcelable("payload", ParcelFileDescriptor.open(payload, ParcelFileDescriptor.MODE_READ_ONLY))
                     putLong("length", frame.size.toLong())
-                    putInt("localCount", 0)
+                    putInt("localCount", if (nonEmptyPointSnapshot) 1 else 0)
                     putInt("watermarkCount", 0)
                     putByteArray("digest", MessageDigest.getInstance("SHA-256").digest(frame))
                 }
@@ -542,6 +548,67 @@ class CutoverBinderCoordinatorTest {
         assertEquals(0, barrier.snapshot().workers)
         assertEquals(CutoverRuntimeSession.State.UNCERTAIN, runtime.state())
         coordinator.close()
+    }
+
+    @Test
+    fun `wear runtime accepts empty snapshot but refuses unowned point hydration`() {
+        val bytes = ByteArrayOutputStream()
+        java.util.zip.DeflaterOutputStream(bytes).use {
+            it.write(
+                """{"v":2,"it":"SK","a":"synthetic-app","s":"synthetic-key","t":"token","e":253402300799999}"""
+                    .toByteArray(),
+            )
+        }
+        val identity = java.util.Base64.getUrlEncoder().encodeToString(bytes.toByteArray())
+        for (nonEmpty in listOf(false, true)) {
+            val fixture = Fixture(nonEmpty).apply {
+                communityIdentity = identity
+                customIdentity = identity
+            }
+            val coordinator = fixture.coordinator(retirement = LocalRetirementBarrier())
+            coordinator.reconcile("pdl", "point")
+            val recovery = object : RecoveryFence {
+                var dirty = false
+                override fun canBegin() = !dirty
+                override fun markDirty(): Boolean { dirty = true; return true }
+                override fun isCurrentAttemptDirty() = dirty
+                override fun markCleanAfterLocalShutdown() = false
+            }
+            var hydrated = false
+            var started = false
+            var closed = false
+            val runtime = coordinator.wearRuntime(
+                fixture.context, "synthetic-uid", recovery,
+                hostRetirementAdmission = { it() },
+                createRuntime = {
+                    object : GuardedRuntimeHandle, OfflinePointHydrationHandle {
+                        override fun hydrateOffline(action: (DittoPointWriter) -> Boolean): Boolean {
+                            hydrated = true
+                            return true
+                        }
+                        override fun start(): Boolean { started = true; return true }
+                        override fun locallyReady() = true
+                        override fun stopWorkersAndJoin() = true
+                        override fun close(): Boolean { closed = true; return true }
+                    }
+                },
+            )
+            if (nonEmpty) {
+                val error = assertThrows(IllegalStateException::class.java) { runtime.start() }
+                assertEquals("Legacy point identity ownership unproven", error.message)
+                assertFalse(started)
+                assertTrue(closed)
+                assertEquals(CutoverRuntimeSession.State.UNCERTAIN, runtime.state())
+            } else {
+                assertTrue(runtime.start())
+                assertTrue(started)
+                assertTrue(runtime.dataReady())
+                runtime.stop()
+                assertTrue(closed)
+            }
+            assertFalse(hydrated)
+            coordinator.close()
+        }
     }
 
     @Test

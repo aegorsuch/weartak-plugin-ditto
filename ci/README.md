@@ -47,7 +47,9 @@ if ($LASTEXITCODE -eq 0) { java -cp .gradle\version-tests WearVersionTest }
 `86710418b3f7cf12168fa81bb5f9a7e7e34e8aa3`, verifies its tree, and builds
 the combined SDK using this repository's `plugin-sdk.json` pin. The core builder
 verifies the SDK source tree, overlay and platform AAR hash. On Linux it normalizes
-supported ZIP file modes before enforcing the full SDK hash. The core builder
+supported ZIP file modes before enforcing the full SDK hash. The current pin is
+qualified on Linux only; Windows preparation and Gradle builds fail until a Windows
+hash for this exact SDK and overlay is independently qualified. The core builder
 restricts the job token to the SDK fetch and clears it before SDK checkout and
 Gradle; this wrapper also keeps it out of core checkout. Failed preparation removes
 the output and temporary inputs. The separate host-services AAR must not be added:
@@ -79,6 +81,16 @@ Unsigned CI tests clear the variable before building. Users can select the embed
 COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encrypted
 and apply on the next host start. Migration remains inactive. Do not commit the value
 or print it in job logs.
+
+The authenticated Ditto PDL V1 endpoint can queue a custom selection without
+starting mesh only while the registered host lifecycle owns a proven
+never-admitted runtime. Binding/start generation changes revoke queued saves;
+admitted writes serialize against lifecycle start. Session death/close fences
+further writes, while a process-wide slot blocks overlapping operations until
+the admitted worker returns. Caller timeout is not cancellation. Successful
+readback returns `SAVED_PENDING_ACTIVATION`, never `APPLIED`; ambiguous writes
+return `UNCERTAIN`. Missing ownership rejects without a settings write.
+Previously admitted native runtimes and preactivation remain unsupported.
 
 The protected-main signed build is a post-merge release/install gate, not a prerequisite
 for merging the source change. It must confirm the merged source SHA, canonical version,

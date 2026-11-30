@@ -4,6 +4,9 @@
         android:name="com.weartak.plugin.permission.BIND_PLUGIN"
         android:protectionLevel="signature" />
     <permission
+        android:name="com.weartak.plugin.ditto.permission.BIND_DITTO_PDL_V1"
+        android:protectionLevel="signature" />
+    <permission
         android:name="com.weartak.plugin.ditto.permission.BIND_TRACKER_DITTO_V1"
         android:knownCerts="@string/tracker_release_signer_sha256"
         android:protectionLevel="signature|knownSigner" />
@@ -60,6 +63,14 @@
             <intent-filter>
                 <action android:name="com.weartak.plugin.action.PLUGIN_SERVICE" />
                 <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+        <service
+            android:name=".pdl.DittoPdlServiceV1"
+            android:exported="true"
+            android:permission="com.weartak.plugin.ditto.permission.BIND_DITTO_PDL_V1">
+            <intent-filter>
+                <action android:name="com.weartak.plugin.ditto.action.PDL_V1" />
             </intent-filter>
         </service>
         <service
