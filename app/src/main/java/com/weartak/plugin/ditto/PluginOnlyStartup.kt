@@ -198,24 +198,35 @@ internal class PluginOnlyStartup(
     }
 
     /** Proves shutdown only during [operation], which must not start native work; callers must fence their host session. */
-    internal fun <T> withProvenStoppedRuntime(timeoutMillis: Long, operation: () -> T): T {
+    internal fun <T : Any> withProvenStoppedRuntime(timeoutMillis: Long, operation: () -> T): T =
+        checkNotNull(tryWithProvenStoppedRuntime(timeoutMillis, operation)) { "Plugin-only shutdown not proven" }
+
+    /**
+     * Null means no admission and no callback invocation. Callback failures propagate unchanged:
+     * an ambiguous settings write must not be mistaken for a mutation-free unavailable result.
+     */
+    internal fun <T : Any> tryWithProvenStoppedRuntime(timeoutMillis: Long, operation: () -> T): T? {
         val reservation = Any()
-        check(processGate.acquire(reservation, timeoutMillis)) { "Runtime ownership unavailable" }
+        if (!processGate.acquire(reservation, timeoutMillis)) return null
         try {
             return synchronized(lock) {
-                val selected = checkNotNull(connection) { "Plugin-only connection unavailable" }
-                check(!processGate.hasNativeAdmission() && !closed && trusted(selected.uid, selected.packageName) &&
-                    selected.controlBinder.isBinderAlive && selected.transportBinder.isBinderAlive &&
-                    selected.pointHostBinder.isBinderAlive &&
-                    state == State.UNAVAILABLE && !startupRunning && !cleanupInProgress &&
-                    !nativeAdmitted && !accepting && !attempted && activeGeneration == null &&
-                    engine == null && transport == null && pointSession == null
-                ) { "Plugin-only shutdown not proven" }
+                if (!stoppedHostIsLive()) return@synchronized null
                 operation()
             }
         } finally {
             processGate.release(reservation, provenStopped = true)
         }
+    }
+
+    /** Recheck within a held stopped reservation; this observation alone does not admit writes. */
+    internal fun stoppedHostIsLive(): Boolean = synchronized(lock) {
+        val selected = connection ?: return@synchronized false
+        !processGate.hasNativeAdmission() && !closed && trusted(selected.uid, selected.packageName) &&
+            selected.controlBinder.isBinderAlive && selected.transportBinder.isBinderAlive &&
+            selected.pointHostBinder.isBinderAlive &&
+            state == State.UNAVAILABLE && !startupRunning && !cleanupInProgress &&
+            !nativeAdmitted && !accepting && !attempted && activeGeneration == null &&
+            engine == null && transport == null && pointSession == null
     }
 
     internal fun setStateListener(listener: ((State) -> Unit)?) = synchronized(lock) {

@@ -305,6 +305,26 @@ internal class DittoPluginBinder(
         true
     }
 
+    internal fun <T : Any> withStoppedPdlOwner(
+        snapshot: PluginBindingRegistry.HostSnapshot,
+        operation: () -> T,
+    ): T? = synchronized(lock) {
+        if (!isCurrentHostSnapshot(snapshot)) return@synchronized null
+        // Preactivation owns a separate admission domain; absence is required for this path.
+        if (runtimeRequested || preactivation != null) return@synchronized null
+        if (!DittoOwnershipRegistry.get(context).runtime.isPermanentlyInert()) return@synchronized null
+        runtimeOwner.withNeverAdmittedRuntime {
+            pluginOnly.tryWithProvenStoppedRuntime(1) {
+                operation()
+            }
+        }
+    }
+
+    /** Validity recheck only; the caller must already hold [withStoppedPdlOwner]'s reservation. */
+    internal fun stoppedPdlOwnerIsCurrent(snapshot: PluginBindingRegistry.HostSnapshot): Boolean = synchronized(lock) {
+        isCurrentHostSnapshot(snapshot) && !runtimeRequested && pluginOnly.stoppedHostIsLive()
+    }
+
     internal fun close() = synchronized(lock) {
         if (closed) return@synchronized
         closed = true

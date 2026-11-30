@@ -20,9 +20,28 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.Base64
+import java.util.ArrayDeque
+import java.util.concurrent.Executor
+import java.util.zip.DeflaterOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 class DittoPdlControlTest {
+    private class Queue : Executor {
+        private val tasks = ArrayDeque<Runnable>()
+        override fun execute(command: Runnable) { tasks.addLast(command) }
+        fun run() { tasks.removeFirst().run() }
+    }
+
+    private fun identity(key: String = "synthetic-key"): String {
+        val json = """{"v":2,"it":"SK","a":"synthetic-app","s":"$key","t":"synthetic-token","e":4102444800000}"""
+        val bytes = ByteArrayOutputStream()
+        DeflaterOutputStream(bytes).use { it.write(json.toByteArray(Charsets.UTF_8)) }
+        return Base64.getUrlEncoder().encodeToString(bytes.toByteArray())
+    }
+
     private class Token : Binder() {
         private var recipient: IBinder.DeathRecipient? = null
         private var alive = true
@@ -123,5 +142,167 @@ class DittoPdlControlTest {
         oldDeath.binderDied()
         assertEquals(DittoPdlContractV1.VERSION, control.getVersion(token))
         control.close()
+    }
+
+    @Test
+    fun `queued save is correlated idempotent and never reports applied`() {
+        val queue = Queue()
+        var writes = 0
+        val control = DittoPdlControl({ 123 }, { true }, {
+            StoppedPdlSave { _, commit ->
+                commit { writes++ }
+                DittoPdlStatusV1.SAVED_PENDING_ACTIVATION
+            }
+        }, queue, PdlOperationSlot())
+        val token = Token()
+        val id = "00000000-0000-4000-8000-000000000001"
+        val encoded = identity()
+        assertEquals(DittoPdlSessionResultV1.OK, control.openSession(token))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, control.applyCustomPdl(token, id, encoded))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, control.applyCustomPdl(token, id, encoded))
+        assertEquals(DittoPdlApplyResultV1.OPERATION_CONFLICT, control.applyCustomPdl(token, id, identity("other")))
+        assertEquals(DittoPdlApplyResultV1.OPERATION_CONFLICT, control.applyCustomPdl(token, id, ""))
+        assertEquals(DittoPdlStatusV1.PENDING, control.getApplyStatus(token, id))
+        assertEquals(DittoPdlStatusV1.UNKNOWN, control.getApplyStatus(token, "other"))
+        assertEquals(0, writes)
+        queue.run()
+        assertEquals(1, writes)
+        assertEquals(DittoPdlStatusV1.SAVED_PENDING_ACTIVATION, control.getApplyStatus(token, id))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, control.applyCustomPdl(token, id, encoded))
+        assertEquals(1, writes)
+        control.close()
+    }
+
+    @Test
+    fun `dead queued session cannot write or overlap replacement service`() {
+        val queue = Queue()
+        val slot = PdlOperationSlot()
+        var writes = 0
+        val backend = StoppedPdlSave { _, commit ->
+            commit { writes++ }
+            DittoPdlStatusV1.SAVED_PENDING_ACTIVATION
+        }
+        val first = DittoPdlControl({ 123 }, { true }, { backend }, queue, slot)
+        val second = DittoPdlControl({ 123 }, { true }, { backend }, queue, slot)
+        val token = Token()
+        val next = Token()
+        val id = "00000000-0000-4000-8000-000000000002"
+        assertEquals(DittoPdlSessionResultV1.OK, first.openSession(token))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, first.applyCustomPdl(token, id, identity()))
+        token.die()
+        assertEquals(DittoPdlSessionResultV1.BUSY, second.openSession(next))
+        queue.run()
+        assertEquals(0, writes)
+        assertEquals(DittoPdlStatusV1.INACTIVE_SESSION, first.getApplyStatus(token, id))
+        assertEquals(DittoPdlSessionResultV1.OK, second.openSession(next))
+        assertEquals(DittoPdlStatusV1.UNKNOWN, second.getApplyStatus(next, id))
+        first.close()
+        second.close()
+    }
+
+    @Test
+    fun `write uncertainty is not reported as rejected or saved`() {
+        val queue = Queue()
+        val token = Token()
+        val id = "00000000-0000-4000-8000-000000000003"
+        lateinit var control: DittoPdlControl
+        control = DittoPdlControl({ 123 }, { true }, {
+            StoppedPdlSave { _, commit ->
+                commit {
+                    assertEquals(DittoPdlStatusV1.PENDING, control.getApplyStatus(token, id))
+                    throw IOException("synthetic uncertainty")
+                }
+                DittoPdlStatusV1.SAVED_PENDING_ACTIVATION
+            }
+        }, queue, PdlOperationSlot())
+        assertEquals(DittoPdlSessionResultV1.OK, control.openSession(token))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, control.applyCustomPdl(token, id, identity()))
+        queue.run()
+        assertEquals(DittoPdlStatusV1.UNCERTAIN, control.getApplyStatus(token, id))
+        control.close()
+    }
+
+    @Test
+    fun `close during admitted write is prompt but fences subsequent commits and new admission`() {
+        val queue = Queue()
+        val slot = PdlOperationSlot()
+        val token = Token()
+        val next = Token()
+        val id = "00000000-0000-4000-8000-000000000005"
+        var writes = 0
+        val replacement = DittoPdlControl({ 123 }, { true }, executor = queue, operationSlot = slot)
+        lateinit var control: DittoPdlControl
+        control = DittoPdlControl({ 123 }, { true }, {
+            StoppedPdlSave { _, commit ->
+                commit {
+                    writes++
+                    assertEquals(DittoPdlSessionResultV1.OK, control.closeSession(token))
+                    assertEquals(DittoPdlSessionResultV1.BUSY, replacement.openSession(next))
+                }
+                commit { writes++ }
+                DittoPdlStatusV1.SAVED_PENDING_ACTIVATION
+            }
+        }, queue, slot)
+        assertEquals(DittoPdlSessionResultV1.OK, control.openSession(token))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, control.applyCustomPdl(token, id, identity()))
+        queue.run()
+        assertEquals(1, writes)
+        assertEquals(DittoPdlStatusV1.INACTIVE_SESSION, control.getApplyStatus(token, id))
+        assertEquals(DittoPdlSessionResultV1.OK, replacement.openSession(next))
+        replacement.close()
+        control.close()
+    }
+
+    @Test
+    fun `trust revocation after admission cannot claim mutation free rejection`() {
+        val queue = Queue()
+        var trusted = true
+        val token = Token()
+        val id = "00000000-0000-4000-8000-000000000006"
+        val encoded = identity()
+        lateinit var control: DittoPdlControl
+        control = DittoPdlControl({ 123 }, { trusted }, {
+            StoppedPdlSave { _, commit ->
+                commit { trusted = false }
+                DittoPdlStatusV1.SAVED_PENDING_ACTIVATION
+            }
+        }, queue, PdlOperationSlot())
+        assertEquals(DittoPdlSessionResultV1.OK, control.openSession(token))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, control.applyCustomPdl(token, id, encoded))
+        queue.run()
+        assertEquals(DittoPdlStatusV1.UNCERTAIN, control.getApplyStatus(token, id))
+        assertEquals(DittoPdlApplyResultV1.UNCERTAIN, control.applyCustomPdl(token, id, encoded))
+        assertEquals(DittoPdlStatusV1.UNAUTHORIZED, control.getApplyStatus(Token(), id))
+        control.close()
+    }
+
+    @Test
+    fun `invalid identity and unavailable stopped proof never invoke write`() {
+        val queue = Queue()
+        var calls = 0
+        val control = DittoPdlControl({ 123 }, { true }, {
+            StoppedPdlSave { _, _ ->
+                calls++
+                DittoPdlStatusV1.REJECTED
+            }
+        }, queue, PdlOperationSlot())
+        val token = Token()
+        val id = "00000000-0000-4000-8000-000000000004"
+        assertEquals(DittoPdlSessionResultV1.OK, control.openSession(token))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, control.applyCustomPdl(token, id, "invalid"))
+        queue.run()
+        assertEquals(0, calls)
+        assertEquals(DittoPdlStatusV1.REJECTED, control.getApplyStatus(token, id))
+        control.close()
+
+        val next = Token()
+        val unavailable = DittoPdlControl({ 123 }, { true }, {
+            StoppedPdlSave { _, _ -> DittoPdlStatusV1.REJECTED }
+        }, queue, PdlOperationSlot())
+        assertEquals(DittoPdlSessionResultV1.OK, unavailable.openSession(next))
+        assertEquals(DittoPdlApplyResultV1.ACCEPTED_PENDING, unavailable.applyCustomPdl(next, id, identity()))
+        queue.run()
+        assertEquals(DittoPdlStatusV1.REJECTED, unavailable.getApplyStatus(next, id))
+        unavailable.close()
     }
 }

@@ -82,6 +82,16 @@ COMMUNITY PDL or enter a custom PDL in plugin settings; settings are stored encr
 and apply on the next host start. Migration remains inactive. Do not commit the value
 or print it in job logs.
 
+The authenticated Ditto PDL V1 endpoint can queue a custom selection without
+starting mesh only while the registered host lifecycle owns a proven
+never-admitted runtime. Binding/start generation changes revoke queued saves;
+admitted writes serialize against lifecycle start. Session death/close fences
+further writes, while a process-wide slot blocks overlapping operations until
+the admitted worker returns. Caller timeout is not cancellation. Successful
+readback returns `SAVED_PENDING_ACTIVATION`, never `APPLIED`; ambiguous writes
+return `UNCERTAIN`. Missing ownership rejects without a settings write.
+Previously admitted native runtimes and preactivation remain unsupported.
+
 The protected-main signed build is a post-merge release/install gate, not a prerequisite
 for merging the source change. It must confirm the merged source SHA, canonical version,
 signer, and ARMv7 native libraries before artifact delivery or device testing. The

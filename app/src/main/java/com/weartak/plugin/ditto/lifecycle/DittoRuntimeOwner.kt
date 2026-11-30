@@ -35,6 +35,13 @@ internal class DittoRuntimeOwner(
     private var startResult: StartSyncResult? = null
     private var releaseRequested = false
     private var releaseResult: DittoRuntimeReleaseResult? = null
+    private var admissionAttempted = initialRuntime != null
+
+    @Synchronized
+    internal fun <T> withNeverAdmittedRuntime(operation: () -> T): T? {
+        if (admissionAttempted || runtime != null) return null
+        return operation()
+    }
 
     @Synchronized
     fun requestStart(): StartSyncResult {
@@ -47,6 +54,7 @@ internal class DittoRuntimeOwner(
         val activeRuntime = runtime ?: try {
             val factory = runtimeFactory
                 ?: return StartSyncResult.BLOCKED_RUNTIME_FACTORY_UNAVAILABLE
+            admissionAttempted = true
             factory.create().also {
                 runtime = it
                 lifecycle = lifecycleFor(it)

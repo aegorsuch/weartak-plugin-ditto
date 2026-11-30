@@ -511,10 +511,15 @@ class PluginOnlyStartupTest {
             engine()
         }, executor, processGate = gate)
         try {
+            assertNull(startup.tryWithProvenStoppedRuntime(50) { fail("Unbound runtime cannot admit a write") })
             assertThrows(IllegalStateException::class.java) {
                 startup.withProvenStoppedRuntime(50) { fail("Unbound runtime cannot be proven stopped") }
             }
             startup.initialize(123, "host", extras(Identity()), Control())
+            val writeFailure = IllegalStateException("Ambiguous write")
+            assertSame(writeFailure, assertThrows(IllegalStateException::class.java) {
+                startup.tryWithProvenStoppedRuntime(1_000) { throw writeFailure }
+            })
             val update = updater.submit<String> {
                 startup.withProvenStoppedRuntime(1_000) {
                     entered.countDown()
@@ -534,11 +539,13 @@ class PluginOnlyStartupTest {
             requested.get(5, TimeUnit.SECONDS)
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(PluginOnlyStartup.State.STARTED, startup.state())
+            assertNull(startup.tryWithProvenStoppedRuntime(50) { fail("Active runtime cannot admit a write") })
             assertThrows(IllegalStateException::class.java) {
                 startup.withProvenStoppedRuntime(50) { fail("Active runtime cannot be proven stopped") }
             }
             startup.stop()
             executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertNull(startup.tryWithProvenStoppedRuntime(1_000) { fail("Native close cannot prove shutdown") })
             assertThrows(IllegalStateException::class.java) {
                 startup.withProvenStoppedRuntime(1_000) { fail("Native shutdown is not proven") }
             }
@@ -1824,6 +1831,71 @@ class PluginOnlyStartupTest {
         } finally {
             release.countDown()
             startup.close()
+            ShadowBinder.reset()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun `registered stopped owner serializes start and rejects replaced host generations`() {
+        val app = RuntimeEnvironment.getApplication()
+        val pm = shadowOf(app.packageManager)
+        val signature = Signature("010203")
+        pm.getInternalMutablePackageInfo(app.packageName).signatures = arrayOf(signature)
+        pm.addPackage(PackageInfo().apply {
+            packageName = "host"
+            applicationInfo = ApplicationInfo().apply { packageName = "host"; uid = 123 }
+            signatures = arrayOf(signature)
+            requestedPermissions = arrayOf(WearTakPluginContract.PERMISSION_BIND_PLUGIN)
+            requestedPermissionsFlags = intArrayOf(PackageInfo.REQUESTED_PERMISSION_GRANTED)
+        })
+        pm.setPackagesForUid(123, "host")
+        ShadowBinder.setCallingUid(123)
+        val startup = pluginOnlyStartup({ false }, { _, _ -> true }, FakeRecoveryFence(), { _, _, _, _ ->
+            throw AssertionError("Saving must not start mesh")
+        }, processGate = PluginOnlyRuntimeGate())
+        val lifecycle = PluginLifecycleMachine().apply { dispatch(PluginLifecycleEvent.BIND_ATTACHED) }
+        val binder = DittoPluginBinder(app, lifecycle, pluginOnly = startup)
+        val registry = PluginBindingRegistry()
+        val workers = Executors.newFixedThreadPool(2)
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val startRequested = CountDownLatch(1)
+        try {
+            assertTrue(binder.registerBinding(registry))
+            val init = PluginInitParcel("host", 123, BuildConfig.APPLICATION_ID, extras(Identity()))
+            binder.initializePluginV2(init, Control(), null)
+            val stale = checkNotNull(registry.hostSnapshot(123))
+            binder.initializePluginV2(init, Control(), null)
+            assertNull(binder.withStoppedPdlOwner(stale) { fail("Stale generation cannot write") })
+            val current = checkNotNull(registry.hostSnapshot(123))
+            val save = workers.submit<String?> {
+                registry.withCurrentBinding { binding ->
+                    binding.withStoppedPdlOwner(current) {
+                        entered.countDown()
+                        check(finish.await(5, TimeUnit.SECONDS))
+                        "saved"
+                    }
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val start = workers.submit {
+                ShadowBinder.setCallingUid(123)
+                startRequested.countDown()
+                binder.startPlugin()
+            }
+            assertTrue(startRequested.await(5, TimeUnit.SECONDS))
+            assertFalse(start.isDone)
+            finish.countDown()
+            assertEquals("saved", save.get(5, TimeUnit.SECONDS))
+            start.get(5, TimeUnit.SECONDS)
+            val requested = checkNotNull(registry.hostSnapshot(123))
+            assertNull(binder.withStoppedPdlOwner(requested) { fail("Requested runtime cannot write") })
+        } finally {
+            finish.countDown()
+            binder.close()
+            workers.shutdownNow()
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS))
             ShadowBinder.reset()
         }
     }
