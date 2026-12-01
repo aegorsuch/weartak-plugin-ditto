@@ -18,7 +18,7 @@
     <uses-feature android:name="android.hardware.type.watch" android:required="true" />
 
     <queries>
-        <package android:name="com.aitech.weartak_civ" />
+        <package android:name="com.weartak.wearos" />
         <package android:name="com.tak.weartak_tracker" />
         <intent>
             <action android:name="com.weartak.plugin.action.PLUGIN_SERVICE" />

@@ -19,14 +19,14 @@ import org.robolectric.shadows.ShadowSigningInfo
 
 @RunWith(RobolectricTestRunner::class)
 class CommunityHostTrustTest {
-    private val host = "com.aitech.weartak_civ"
+    private val host = "com.weartak.wearos"
     private val uid = 12345
     private val signature = Signature("010203")
     private val digest = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
     private val context = RuntimeEnvironment.getApplication()
     private val packageManager = context.packageManager
     private val shadowPackageManager = shadowOf(packageManager)
-    private val trust = CommunityHostTrust(packageManager, host, digest)
+    private val trust = CommunityHostTrust(packageManager, expectedSigner = digest)
 
     private fun install(vararg signatures: Signature) {
         installHost(host, *signatures)
@@ -69,6 +69,16 @@ class CommunityHostTrustTest {
         assertFalse(trust.matches(uid, host))
         install()
         assertFalse(trust.matches(uid, host))
+    }
+
+    @Test
+    fun `legacy WearOS package is rejected even with matching signer`() {
+        val legacy = "com.aitech.weartak_civ"
+        installHost(legacy, signature)
+        assertFalse(trust.matches(uid, legacy))
+        assertFalse(trust.matches(uid, host))
+        install(signature)
+        assertTrue(trust.matches(uid, host))
     }
 
     @Test

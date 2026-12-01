@@ -13,5 +13,5 @@ internal class DittoHostTrust(
     )
 
     fun matches(uid: Int): Boolean =
-        wear.matches(uid, "com.aitech.weartak_civ") || tracker.matches(uid)
+        wear.matches(uid, CommunityHostTrust.HOST_PACKAGE) || tracker.matches(uid)
 }
