@@ -10,6 +10,7 @@ import android.os.IBinder
 import android.os.RemoteException
 import android.util.Log
 import com.weartak.plugin.ditto.CommunityHostTrust
+import com.weartak.plugin.ditto.CommunityHostTrust.Companion.HOST_PACKAGE
 import com.weartak.plugin.ditto.LocalRetirementBarrier
 import com.weartak.plugin.ditto.lifecycle.DittoCommunityProvisioning
 import com.weartak.plugin.sdk.dittopdl.v1.DittoPdlApplyResultV1
@@ -66,9 +67,6 @@ class DittoPdlServiceV1 : Service() {
         super.onDestroy()
     }
 
-    private companion object {
-        const val HOST_PACKAGE = "com.aitech.weartak_civ"
-    }
 }
 
 internal class PdlOperationSlot {

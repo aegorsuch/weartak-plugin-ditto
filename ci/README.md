@@ -91,6 +91,10 @@ the admitted worker returns. Caller timeout is not cancellation. Successful
 readback returns `SAVED_PENDING_ACTIVATION`, never `APPLIED`; ambiguous writes
 return `UNCERTAIN`. Missing ownership rejects without a settings write.
 Previously admitted native runtimes and preactivation remain unsupported.
+The Wear OS host package is `com.weartak.wearos`, authenticated with the existing
+pinned WearTAK release signer and exclusive UID ownership. The former
+`com.aitech.weartak_civ` package is not authorized. The plugin application ID
+remains `com.weartak.plugin.ditto`; signature permissions are still required.
 
 The protected-main signed build is a post-merge release/install gate, not a prerequisite
 for merging the source change. It must confirm the merged source SHA, canonical version,

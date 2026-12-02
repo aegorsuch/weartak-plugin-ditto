@@ -31,7 +31,7 @@ class DittoHostTrustTest {
     private val trackerSignature = Signature("040506")
     private fun digest(signature: Signature) = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
     private val trust = DittoHostTrust(
-        CommunityHostTrust(context.packageManager, "com.aitech.weartak_civ", digest(wearSignature)),
+        CommunityHostTrust(context.packageManager, expectedSigner = digest(wearSignature)),
         TrackerHostTrust(context, digest(trackerSignature)),
     )
 
@@ -50,7 +50,7 @@ class DittoHostTrustTest {
 
     @Test
     fun `distinct pinned hosts are trusted only with exclusive uid and correct signer`() {
-        val wear = "com.aitech.weartak_civ"
+        val wear = "com.weartak.wearos"
         val tracker = DittoContractV1.TRACKER_PACKAGE
         install(wear, 123, wearSignature)
         install(tracker, 456, trackerSignature)
@@ -68,7 +68,7 @@ class DittoHostTrustTest {
     @Test
     @Config(sdk = [30])
     fun `Android 11 permits pinned WearOS caller but not Tracker`() {
-        install("com.aitech.weartak_civ", 123, wearSignature)
+        install("com.weartak.wearos", 123, wearSignature)
         install(DittoContractV1.TRACKER_PACKAGE, 456, trackerSignature)
         assertTrue(trust.matches(123))
         assertFalse(trust.matches(456))
@@ -76,7 +76,7 @@ class DittoHostTrustTest {
 
     @Test
     fun `revoked owner signer triggers shutdown while unrelated caller cannot disturb lease`() {
-        val wear = "com.aitech.weartak_civ"
+        val wear = "com.weartak.wearos"
         install(wear, 123, wearSignature)
         val calls = mutableListOf<String>()
         val runtime = GuardedRuntime(GuardedRuntimeFactory {
@@ -111,7 +111,7 @@ class DittoHostTrustTest {
     fun `revoked owner with unproven shutdown fences both hosts`() {
         val tracker = DittoContractV1.TRACKER_PACKAGE
         install(tracker, 456, trackerSignature)
-        install("com.aitech.weartak_civ", 123, wearSignature)
+        install("com.weartak.wearos", 123, wearSignature)
         var stops = 0
         val runtime = object : TrackerOwnershipRuntime {
             override fun canAcquireLease() = true
